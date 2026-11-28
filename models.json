@@ -1,0 +1,90 @@
+{
+  "gpt2_10b": {
+    "n_embd": 2560,
+    "n_inner": 10240,
+    "n_head": 40,
+    "n_layer": 46,
+    "activation_function": "gelu"
+  },
+  "gpt2_20b": {
+    "n_embd": 5120,
+    "n_inner": 20480,
+    "n_head": 40,
+    "n_layer": 64,
+    "activation_function": "gelu"
+  },
+  "gpt2_30b": {
+    "n_embd": 5120,
+    "n_inner": 20480,
+    "n_head": 40,
+    "n_layer": 96,
+    "activation_function": "gelu"
+  },
+  "gpt2_40b": {
+    "n_embd": 5120,
+    "n_inner": 20480,
+    "n_head": 40,
+    "n_layer": 128,
+    "activation_function": "gelu"
+  },
+  "gpt-moe_tiny": {
+    "n_embd": 128,
+    "n_inner": 256,
+    "n_head": 4,
+    "n_layer": 4,
+    "n_positions": 512,
+    "activation_function": "gelu",
+    "num_experts": 4,
+    "top_k": 2,
+    "moe_every_n": 1,
+    "capacity_factor": 1.25,
+    "aux_loss_weight": 0.01,
+    "dense_ffn": 256,
+    "expert_ffn": 256
+  },
+  "gpt-moe_small": {
+    "n_embd": 256,
+    "n_inner": 512,
+    "n_head": 4,
+    "n_layer": 6,
+    "n_positions": 512,
+    "activation_function": "gelu",
+    "num_experts": 8,
+    "top_k": 2,
+    "moe_every_n": 1,
+    "capacity_factor": 1.25,
+    "aux_loss_weight": 0.01,
+    "dense_ffn": 512,
+    "expert_ffn": 512
+  },
+  "gpt-moe_medium": {
+    "n_embd": 512,
+    "n_inner": 2048,
+    "n_head": 8,
+    "n_layer": 12,
+    "n_positions": 512,
+    "activation_function": "gelu",
+    "num_experts": 8,
+    "top_k": 2,
+    "moe_every_n": 1,
+    "capacity_factor": 1.25,
+    "aux_loss_weight": 0.01,
+    "dense_ffn": 2048,
+    "expert_ffn": 2048
+  },
+  "gpt-moe_large": {
+    "n_embd": 768,
+    "n_inner": 3072,
+    "n_head": 12,
+    "n_layer": 12,
+    "n_positions": 512,
+    "activation_function": "gelu",
+    "num_experts": 16,
+    "top_k": 2,
+    "moe_every_n": 1,
+    "capacity_factor": 1.25,
+    "aux_loss_weight": 0.01,
+    "dense_ffn": 3072,
+    "expert_ffn": 3072
+  }
+}
