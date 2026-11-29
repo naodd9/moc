@@ -171,12 +171,11 @@ def _synthetic_data(save_dir: Path, dataset: str, seq_length: int):
     import time
     import numpy as np
     import torch
-    from megatron.data.indexed_dataset import IndexedDatasetBuilder
 
     safe_name = "".join(
         c if c.isalnum() or c in "-_" else "_" for c in dataset)
     prefix = save_dir / "moc_synthetic_data" / (
-        safe_name + "_text_document")
+        safe_name + "_mmap_text_document")
     prefix.parent.mkdir(parents=True, exist_ok=True)
     bin_path = Path(str(prefix) + ".bin")
     idx_path = Path(str(prefix) + ".idx")
@@ -202,7 +201,8 @@ def _synthetic_data(save_dir: Path, dataset: str, seq_length: int):
             .format(prefix))
 
     tmp_prefix = Path(str(prefix) + ".tmp")
-    builder = IndexedDatasetBuilder(str(tmp_prefix) + ".bin", dtype=np.int64)
+    from megatron.data.indexed_dataset import MMapIndexedDatasetBuilder
+    builder = MMapIndexedDatasetBuilder(str(tmp_prefix) + ".bin", dtype=np.int64)
     rng = np.random.default_rng(1234)
     num_docs = 2048
     for _ in range(num_docs):
@@ -360,7 +360,7 @@ def _build_native_args(args, unknown, ds_config, ds_stage, data_prefix,
     _add(native, unknown, "--save", str(save_dir))
     _add(native, unknown, "--save-interval",
          args.base_freq if args.base_freq and args.base_freq > 0 else train_iters)
-    _add(native, unknown, "--log-interval", 10)
+    _add(native, unknown, "--log-interval", 1)
     _add(native, unknown, "--eval-interval", train_iters + 1)
     _add(native, unknown, "--eval-iters", 0)
 
@@ -547,11 +547,32 @@ def main():
     from megatron.core.enums import ModelType
     from pretrain_gpt import (
         data_post_process,
-        forward_step,
+        forward_step as _pretrain_forward_step,
         model_provider,
         pretrain,
         train_valid_test_datasets_provider,
     )
+
+    def _telemetry_loss_wrapper(loss_fn):
+        import math
+        from megatron.moc.telemetry import get_telemetry
+
+        def _wrapped(output_tensor):
+            loss, loss_dict = loss_fn(output_tensor)
+            try:
+                lm_loss = loss_dict.get('lm loss')
+                if lm_loss is not None:
+                    get_telemetry().record(
+                        'acc', math.exp(-float(lm_loss)))
+            except Exception:
+                pass
+            return loss, loss_dict
+
+        return _wrapped
+
+    def forward_step(data_iterator, model):
+        output_tensor, loss_fn = _pretrain_forward_step(data_iterator, model)
+        return output_tensor, _telemetry_loss_wrapper(loss_fn)
 
     pretrain(
         train_valid_test_datasets_provider,

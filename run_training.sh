@@ -16,6 +16,7 @@ fi
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 
 # ---- helpers -------------------------------------------------------------
+EFFECTIVE="$CONFIG"
 get()  { jq -r "$1 // empty" "$EFFECTIVE"; }
 getn() { local v; v=$(jq -r "$1 // empty" "$EFFECTIVE"); echo "${v:-${2:-}}"; }
 getb() { jq -r "$1 // false" "$EFFECTIVE"; }
@@ -27,10 +28,10 @@ if [[ -n "$MODEL_PROFILE" && -n "$MODELS_FILE" && -f "$MODELS_FILE" ]]; then
   EFFECTIVE=$(mktemp)
   jq --arg p "$MODEL_PROFILE" --slurpfile models "$MODELS_FILE" \
      'if $p != "" then .model = $models[0][$p] else . end' "$CONFIG" > "$EFFECTIVE"
-  trap 'rm -f "$EFFECTIVE" "$CONFIG"' EXIT
+  trap 'rm -f "$EFFECTIVE"' EXIT
 else
   EFFECTIVE="$CONFIG"
-  trap 'rm -f "$CONFIG"' EXIT
+  trap 'rm -f' EXIT
 fi
 
 # ---- environment ---------------------------------------------------------

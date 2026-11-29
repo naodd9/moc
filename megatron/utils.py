@@ -10,9 +10,15 @@ import torch
 from torch.nn.parallel import DistributedDataParallel as torchDDP
 
 from deepspeed.accelerator import get_accelerator
-if get_accelerator().device_name() == 'cuda':
-    from apex.multi_tensor_apply import multi_tensor_applier
-    import amp_C
+try:
+    if get_accelerator().device_name() == 'cuda':
+        from apex.multi_tensor_apply import multi_tensor_applier
+        import amp_C
+        _AMP_AVAILABLE = True
+    else:
+        _AMP_AVAILABLE = False
+except Exception:
+    _AMP_AVAILABLE = False
 
 from megatron import (
     get_args,
@@ -75,7 +81,7 @@ def calc_params_l2_norm(model):
     # Calculate norm
     dummy_overflow_buf = get_accelerator().IntTensor([0])
     
-    if get_accelerator().device_name() == 'cuda':
+    if get_accelerator().device_name() == 'cuda' and _AMP_AVAILABLE:
 
         norm, _ = multi_tensor_applier(
             amp_C.multi_tensor_l2norm,
@@ -84,7 +90,10 @@ def calc_params_l2_norm(model):
             False # no per-parameter norm
         )
     else :
-        norm = torch.norm(params_data,p=2.0)
+        if params_data:
+            norm = torch.sqrt(sum(p.reshape(-1).pow(2).sum() for p in params_data))
+        else:
+            norm = torch.tensor(0.0, device=get_accelerator().current_device_name())
     norm_2 = norm * norm
     # Sum across all model-parallel GPUs.
     torch.distributed.all_reduce(norm_2,

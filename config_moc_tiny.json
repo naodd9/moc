@@ -1,0 +1,56 @@
+{
+  "model_profile": "gpt-moe_tiny",
+  "paths": {
+    "models_file": "./models.json",
+    "deepspeed_config": "./ds_config_moc_zero2.json",
+    "save_dir": "./checkpoints/moc_tiny_run",
+    "log_dir": "/dev/shm/moc_logs"
+  },
+  "env": {
+    "CUDA_HOME": "/usr/local/cuda-12.1",
+    "CUDA_VISIBLE_DEVICES": "0,1",
+    "TORCH_CUDA_ARCH_LIST": "8.6"
+  },
+  "training": {
+    "model": "gpt-moe",
+    "dataset": "wikitext-103",
+    "moe_size": "tiny",
+    "epochs": 1,
+    "batch_size": 1,
+    "seq_length": 256,
+    "lr": 0.0005,
+    "gradient_accumulation_steps": 1,
+    "steps_per_run": 12,
+    "base_freq": 12,
+    "exp_name": "moc_tiny_run"
+  },
+  "model": {
+    "num_experts": 4,
+    "top_k": 2,
+    "moe_every_n": 1,
+    "aux_loss_weight": 0.01
+  },
+  "parallelism": {
+    "num_gpus": 2,
+    "pp_size": 1,
+    "tp_size": 1,
+    "ep_size": 2,
+    "master_port": 29502
+  },
+  "moc": {
+    "enable": true,
+    "two_level": true,
+    "async": true,
+    "adaptive_k": false,
+    "k_snapshot": 1,
+    "k_persist": 1,
+    "sharding_strategy": "ee_an",
+    "selection": "sequential",
+    "plt_threshold": 0.0375
+  },
+  "flashdiff": {
+    "compressor": "topk",
+    "compress_ratio": 0.01,
+    "use_diff": false
+  }
+}

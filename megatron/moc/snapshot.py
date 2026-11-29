@@ -13,6 +13,7 @@ import glob
 import os
 import tempfile
 import threading
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -20,6 +21,7 @@ import torch
 
 from .parallel_state import MoCParallelState, unwrap_model
 from .sharding import ShardingPlan
+from .telemetry import get_telemetry
 from .two_level_manager import (
     BufferStatus,
     CheckpointBuffer,
@@ -148,6 +150,7 @@ class SnapshotEngine:
         buf.client_state = dict(client_state or {})
         buf.k_snapshot = self.k_snapshot
         buf.k_persist = self.k_persist
+        buf._t0 = time.perf_counter()
 
         optimizer = optimizer if optimizer is not None else self.optimizer
         if self.save_optimizer and optimizer is not None:
@@ -209,6 +212,10 @@ class SnapshotEngine:
             self._spill_to_shm(buf)
         except Exception as exc:  # keep the CPU copy for persistence anyway
             buf.error = str(exc)
+        t0 = getattr(buf, "_t0", None)
+        if t0 is not None:
+            get_telemetry().record(
+                "diff_capture_time", time.perf_counter() - t0)
         self.buffers.snapshot_finished(buf)
 
     def _spill_to_shm(self, buf: CheckpointBuffer) -> None:

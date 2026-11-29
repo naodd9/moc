@@ -80,6 +80,8 @@ def _is_moe_module(module: Any) -> bool:
     if n_local is not None and local_ids is not None:
         return True
     n_experts = _attr_chain(module, "num_experts", None)
+    if isinstance(n_experts, (list, tuple)):
+        n_experts = max(n_experts) if n_experts else 0
     if n_experts is not None and n_experts > 1 and \
             _attr_chain(module, "ep_size", None) is not None:
         return True
@@ -113,6 +115,8 @@ def get_num_experts(module: Any) -> int:
     """Best-effort number of experts in a MoE module."""
     n_experts = _attr_chain(module, "num_experts", None)
     if n_experts is not None:
+        if isinstance(n_experts, (list, tuple)):
+            n_experts = max(n_experts) if n_experts else 1
         return int(n_experts)
     size = _expert_container_size(module)
     return int(size) if size is not None else 1

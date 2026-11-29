@@ -9,9 +9,15 @@ except ModuleNotFoundError:
     from torch import inf as inf
 
 from deepspeed.accelerator import get_accelerator
-if get_accelerator().device_name() == 'cuda':
-    from apex.multi_tensor_apply import multi_tensor_applier
-    import amp_C
+try:
+    if get_accelerator().device_name() == 'cuda':
+        from apex.multi_tensor_apply import multi_tensor_applier
+        import amp_C
+        _AMP_AVAILABLE = True
+    else:
+        _AMP_AVAILABLE = False
+except Exception:
+    _AMP_AVAILABLE = False
 
 from megatron.model.module import param_is_not_shared
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
@@ -71,7 +77,7 @@ def clip_grad_norm_fp32(parameters, grads_for_norm,
 
     else:
         if norm_type == 2.0:
-            if get_accelerator().device_name() == 'cuda':
+            if get_accelerator().device_name() == 'cuda' and _AMP_AVAILABLE:
                 dummy_overflow_buf = torch.cuda.IntTensor([0])
                 # Use apex's multi-tensor applier for efficiency reasons.
                 # Multi-tensor applier takes a function and a list of list
@@ -86,7 +92,12 @@ def clip_grad_norm_fp32(parameters, grads_for_norm,
                 else:
                     grad_norm = torch.cuda.FloatTensor([0])
             else:
-                grad_norm = torch.norm(grads_for_norm,p=2.0)
+                if grads_for_norm:
+                    grad_norm = torch.norm(
+                        torch.stack([g.reshape(-1) for g in grads_for_norm]),
+                        p=2.0)
+                else:
+                    grad_norm = torch.tensor(0.0, device=get_accelerator().current_device_name())
             # Since we will be summing across data parallel groups,
             # we need the pow(norm-type).
             total_norm = grad_norm ** norm_type
@@ -104,7 +115,7 @@ def clip_grad_norm_fp32(parameters, grads_for_norm,
     # Scale.
     clip_coeff = max_norm / (total_norm + 1.0e-6)
     if clip_coeff < 1.0:
-        if get_accelerator().device_name() == 'cuda':
+        if get_accelerator().device_name() == 'cuda' and _AMP_AVAILABLE:
             dummy_overflow_buf = get_accelerator().IntTensor([0])
             multi_tensor_applier(amp_C.multi_tensor_scale,
                                 dummy_overflow_buf,

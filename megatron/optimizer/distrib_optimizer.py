@@ -4,7 +4,10 @@
 
 from deepspeed.accelerator import get_accelerator
 if get_accelerator().device_name() == 'cuda':
-    from apex.optimizers import FusedAdam as Adam
+    try:
+        from apex.optimizers import FusedAdam as Adam
+    except Exception:
+        from torch.optim import Adam
 else:
     from torch.optim import Adam
 

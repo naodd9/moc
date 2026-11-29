@@ -40,18 +40,22 @@ def _multi_tensor_copy_this_to_that(this, that, overflow_buf=None):
     is not provided, we default back to simple loop copy to be compatible
     with bfloat16."""
     if get_accelerator().device_name() == 'cuda' and overflow_buf:
-        from apex.multi_tensor_apply import multi_tensor_applier
-        import amp_C
-
-        overflow_buf.fill_(0)
-        # Scaling with factor `1.0` is equivalent to copy.
-        multi_tensor_applier(amp_C.multi_tensor_scale,
-                             overflow_buf,
-                             [this, that],
-                             1.0)
-    else:
-        for this_, that_ in zip(this, that):
-            that_.copy_(this_)
+        try:
+            from apex.multi_tensor_apply import multi_tensor_applier
+            import amp_C
+            _amp = True
+        except Exception:
+            _amp = False
+        if _amp:
+            overflow_buf.fill_(0)
+            # Scaling with factor `1.0` is equivalent to copy.
+            multi_tensor_applier(amp_C.multi_tensor_scale,
+                                 overflow_buf,
+                                 [this, that],
+                                 1.0)
+            return
+    for this_, that_ in zip(this, that):
+        that_.copy_(this_)
 
 
 

@@ -756,6 +756,14 @@ def train_step(forward_step_func, data_iterator,
     """Single training step."""
     args = get_args()
     timers = get_timers()
+    from megatron.moc.telemetry import get_telemetry
+    _telemetry = get_telemetry()
+    _step_t0 = time.perf_counter()
+
+    def _record_step_time():
+        _dt = time.perf_counter() - _step_t0
+        _telemetry.record("train_time", _dt)
+        _telemetry.record("tick_time", _dt)
 
     if args.deepspeed and args.ds_pipeline_enabled:
         if getattr(args, 'moc_enable', False) and getattr(args, 'moc_async', False):
@@ -763,7 +771,11 @@ def train_step(forward_step_func, data_iterator,
             moc_wait_before_update(args)
         num_zeros_in_grad = 0
         assert isinstance(model[0], deepspeed.PipelineEngine)
+        _fb_t0 = time.perf_counter()
         loss = model[0].train_batch(data_iter=data_iterator)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        _telemetry.record("compute_time", time.perf_counter() - _fb_t0)
         additional_losses = model[0].get_additional_losses()
         loss_key = 'lm loss' if additional_losses is None else 'loss'  # use "lm loss" for backward compatibility
         loss_dict = OrderedDict({loss_key: loss})
@@ -772,6 +784,7 @@ def train_step(forward_step_func, data_iterator,
         grad_norm = model[0].get_global_grad_norm()
         update_successful = model[0].was_step_applied()
         skipped_iter = 0 if update_successful else 1
+        _record_step_time()
         return loss_dict, skipped_iter, grad_norm, num_zeros_in_grad
 
     # Set grad to zero.
@@ -795,6 +808,7 @@ def train_step(forward_step_func, data_iterator,
     if args.timing_log_level < 2:
         config.timers = None
 
+    _fb_t0 = time.perf_counter()
     losses_reduced = forward_backward_func(
         forward_step_func=forward_step_func,
         data_iterator=data_iterator,
@@ -809,6 +823,9 @@ def train_step(forward_step_func, data_iterator,
     if config.timers is None:
         config.timers = timers
     timers('forward-backward').stop()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    _telemetry.record("compute_time", time.perf_counter() - _fb_t0)
     if args.mos or args.kd:
         args.teacher_forward = False
 
@@ -857,6 +874,7 @@ def train_step(forward_step_func, data_iterator,
         for key in losses_reduced[0]:
             losses_reduced_for_key = [x[key] for x in losses_reduced]
             loss_reduced[key] = sum(losses_reduced_for_key) / len(losses_reduced_for_key)
+        _record_step_time()
         return loss_reduced, skipped_iter, grad_norm, num_zeros_in_grad
     else:
         if update_successful:
@@ -878,7 +896,9 @@ def train_step(forward_step_func, data_iterator,
             for key in losses_reduced[0]:
                 losses_reduced_for_key = [x[key] for x in losses_reduced]
                 loss_reduced[key] = sum(losses_reduced_for_key) / len(losses_reduced_for_key)
+            _record_step_time()
             return loss_reduced, skipped_iter, grad_norm, num_zeros_in_grad
+    _record_step_time()
     return {}, skipped_iter, grad_norm, num_zeros_in_grad
 
 
@@ -1242,6 +1262,7 @@ def training_log(loss_dict, total_loss_dict, learning_rate, iteration,
         log_string += ' learning rate: {:.3E} |'.format(learning_rate)
         log_string += ' global batch size: {:5d} |'.format(batch_size)
 
+        _lm_loss_avg = None
         for key in total_loss_dict:
             if key not in [advanced_iters_key, skipped_iters_key,
                            nan_iters_key]:
@@ -1249,6 +1270,8 @@ def training_log(loss_dict, total_loss_dict, learning_rate, iteration,
                       float(max(1, total_loss_dict[advanced_iters_key]))
                 if avg > 0.0:
                     log_string += ' {}: {:.6E} |'.format(key, avg)
+                    if key == 'lm loss':
+                        _lm_loss_avg = avg
                 total_loss_dict[key] = get_accelerator().FloatTensor([0.0])
         if loss_scale is not None:
             log_string += ' loss scale: {:.1f} |'.format(loss_scale)
@@ -1270,6 +1293,25 @@ def training_log(loss_dict, total_loss_dict, learning_rate, iteration,
         log_string += ' samples per second: {:.3f} |'.format(samples_per_sec)
         log_string += ' tokens per gpu per second (tgs): {:.3f} |'.format(tokens_per_gpu_per_second)
         log_string += ' TFLOPs: {:.2f} |'.format(tflops)
+        from megatron.moc.telemetry import get_telemetry
+        _tel = get_telemetry().snapshot_and_reset_step()
+        if _lm_loss_avg is not None:
+            _tel["acc"] = math.exp(-_lm_loss_avg)
+        log_string += ' acc: {:.6E} |'.format(_tel.get("acc", 0.0))
+        log_string += ' compute_time: {:.6f} |'.format(
+            _tel.get("compute_time", 0.0))
+        log_string += ' diff_capture_time: {:.6f} |'.format(
+            _tel.get("diff_capture_time", 0.0))
+        log_string += ' diff_save_time: {:.6f} |'.format(
+            _tel.get("diff_save_time", 0.0))
+        log_string += ' checkpoint_time: {:.6f} |'.format(
+            _tel.get("checkpoint_time", 0.0))
+        log_string += ' train_time: {:.6f} |'.format(
+            _tel.get("train_time", 0.0))
+        log_string += ' tick_time: {:.6f} |'.format(
+            _tel.get("tick_time", 0.0))
+        log_string += ' total_time: {:.6f} |'.format(
+            _tel.get("total_time", 0.0))
         total_loss_dict[advanced_iters_key] = 0
         total_loss_dict[skipped_iters_key] = 0
         total_loss_dict[nan_iters_key] = 0
@@ -1285,11 +1327,14 @@ def training_log(loss_dict, total_loss_dict, learning_rate, iteration,
 
 def save_checkpoint_and_time(iteration, model, optimizer, opt_param_scheduler):
     timers = get_timers()
+    from megatron.moc.telemetry import get_telemetry
+    _t0 = time.perf_counter()
     # Extra barrier is added to make sure
     # all ranks report the max time.
     timers('save-checkpoint', log_level=0).start(barrier=True)
     save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
     timers('save-checkpoint').stop(barrier=True)
+    get_telemetry().record("checkpoint_time", time.perf_counter() - _t0)
     checkpoint_throughput_calculator(model, timers('save-checkpoint').elapsed(reset=False))
     timers.log(['save-checkpoint'])
 
@@ -1300,6 +1345,8 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
     """Train the model function."""
     args = get_args()
     timers = get_timers()
+    from megatron.moc.telemetry import get_telemetry
+    _telemetry = get_telemetry()
 
     # Write args to tensorboard
     write_args_to_tensorboard()
@@ -1431,6 +1478,7 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
 
         if args.save and args.save_interval and \
            iteration % args.save_interval == 0:
+            _ckpt_t0 = time.perf_counter()
             if getattr(args, 'moc_enable', False) and \
                     getattr(args, 'moc_async', False):
                 from megatron.moc.integration import moc_start_snapshot
@@ -1439,6 +1487,8 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
             else:
                 save_checkpoint_and_time(iteration, model, optimizer,
                                          opt_param_scheduler)
+            _telemetry.record("checkpoint_time",
+                              time.perf_counter() - _ckpt_t0)
             saved_checkpoint = True
 
         # Exiting based on duration

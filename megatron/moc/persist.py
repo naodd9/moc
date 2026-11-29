@@ -8,12 +8,14 @@ versions without scanning tensor files.
 
 import json
 import os
+import time
 from typing import Any, Dict, List, Set, Tuple
 
 import torch
 
 from .parallel_state import MoCParallelState
 from .sharding import ShardingPlan
+from .telemetry import get_telemetry
 
 
 def persist_dir(save_dir: str, iteration: int) -> str:
@@ -51,6 +53,7 @@ def write_persist(buf, plan: ShardingPlan, pstate: MoCParallelState,
     """Write one rank's K_persist shard plus its JSON index entry."""
     if not save_dir:
         raise ValueError("MoC persist requires a save_dir")
+    _t0 = time.perf_counter()
     directory = persist_dir(save_dir, buf.iteration)
     os.makedirs(directory, exist_ok=True)
 
@@ -113,4 +116,5 @@ def write_persist(buf, plan: ShardingPlan, pstate: MoCParallelState,
     with open(tmp_index, "w") as handle:
         json.dump(index_entry, handle)
     os.replace(tmp_index, index_path)
+    get_telemetry().record("diff_save_time", time.perf_counter() - _t0)
     return path

@@ -14,7 +14,11 @@ from packaging import version
 
 import torch.nn.functional as F
 from megatron.global_vars import set_retro_args, get_retro_args
-from tools.retro.utils import get_args_path as get_retro_args_path
+try:
+    from tools.retro.utils import get_args_path as get_retro_args_path
+except Exception:
+    def get_retro_args_path(*args, **kwargs):
+        return None
 
 from megatron.core.transformer import TransformerConfig
 

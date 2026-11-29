@@ -2,8 +2,20 @@
 
 from deepspeed.accelerator import get_accelerator
 if get_accelerator().device_name() == 'cuda':
-    from apex.optimizers import FusedAdam as Adam
-    from apex.optimizers import FusedSGD as SGD
+    try:
+        from apex.optimizers import FusedAdam as _ApexFusedAdam
+        from apex.optimizers import FusedSGD as SGD
+        import torch
+        _p = torch.nn.Parameter(torch.zeros(1, device='cuda'))
+        try:
+            _ApexFusedAdam([_p], lr=1e-3)
+            Adam = _ApexFusedAdam
+        except RuntimeError:
+            from torch.optim import Adam
+            from torch.optim import SGD
+    except Exception:
+        from torch.optim import Adam
+        from torch.optim import SGD
 else:
     from torch.optim import Adam
     from torch.optim import SGD
