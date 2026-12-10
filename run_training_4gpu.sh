@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Training launcher (150 iterations) configured for 4 GPUs.
 set -euo pipefail
 
 if [[ -x /home/naod/miniconda3/envs/naod_env/bin/deepspeed ]]; then
@@ -20,8 +19,7 @@ MODEL_PROFILE=$(get '.model_profile // empty')
 if [[ -n "$MODEL_PROFILE" && -n "$MODELS_FILE" && -f "$MODELS_FILE" ]]; then
     EFFECTIVE=$(mktemp)
     trap 'rm -f "$EFFECTIVE"' EXIT
-    jq --arg p "$MODEL_PROFILE" --slurpfile models "$MODELS_FILE" \
-       'if $p != "" then .model = $models[0][$p] else . end' "$CONFIG" > "$EFFECTIVE"
+    jq --arg p "$MODEL_PROFILE" --slurpfile models "$MODELS_FILE" 'if $p != "" then .model = $models[0][$p] else . end' "$CONFIG" > "$EFFECTIVE"
 fi
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-12.1}"
@@ -32,11 +30,10 @@ export NCCL_IB_DISABLE=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-# Force 4-GPU execution.
 NUM_GPUS=4
 MASTER_PORT=$(getn '.parallelism.master_port' '29501')
 SAVE_DIR=$(getn '.paths.save_dir' './checkpoints/gpt2xl_4gpu')
-LOG_DIR=$(getn '.paths.log_dir' '/dev/shm/moc_logs')
+LOG_DIR=$(getn '.paths.log_dir' './checkpoints/moc_logs')
 mkdir -p "$SAVE_DIR" "$LOG_DIR"
 RUN_ID="$(date +%Y%m%d_%H%M%S)"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
@@ -45,7 +42,10 @@ export MOC_ENABLE=true MOC_TWO_LEVEL=true MOC_ASYNC=true
 export MOC_K_SNAPSHOT=1 MOC_K_PERSIST=1
 export MOC_SHARDING_STRATEGY=ee_an MOC_SELECTION=sequential
 export MOC_PLT_THRESHOLD=0.0375
-export MOC_SHM_ROOT="${MOC_SHM_ROOT:-/dev/shm/gpt2xl_4gpu}"
+
+export MOC_RAM_ROOT="${MOC_RAM_ROOT:-/dev/shm/moc_staging}"
+export MOC_DISK_ROOT="${MOC_DISK_ROOT:-./checkpoints/moc_shm}"
+mkdir -p "$MOC_RAM_ROOT" "$MOC_DISK_ROOT"
 
 TRAIN_CMD=(
     deepspeed --num_gpus "$NUM_GPUS" --master_port "$MASTER_PORT"
@@ -62,7 +62,7 @@ TRAIN_CMD=(
     --aux-loss-weight 0.01
     --batch-size 1
     --gradient-accumulation-steps 1
-    --steps-per-run 150
+    --steps-per-run 99
     --base-freq 50
     --max-dfs-keep 5
     --save-dir "$SAVE_DIR"
@@ -103,6 +103,3 @@ if [[ -x /home/naod/miniconda3/envs/naod_env/bin/python ]]; then
 fi
 
 exit "$EXIT_CODE"
-EOF
-chmod +x /home/naod/moc/run_training_4gpu.sh
-echo created

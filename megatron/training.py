@@ -758,12 +758,14 @@ def train_step(forward_step_func, data_iterator,
     timers = get_timers()
     from megatron.moc.telemetry import get_telemetry
     _telemetry = get_telemetry()
+    _telemetry.begin_step()
     _step_t0 = time.perf_counter()
 
     def _record_step_time():
         _dt = time.perf_counter() - _step_t0
         _telemetry.record("train_time", _dt)
         _telemetry.record("tick_time", _dt)
+        _telemetry.record("total_time", _dt)
 
     if args.deepspeed and args.ds_pipeline_enabled:
         if getattr(args, 'moc_enable', False) and getattr(args, 'moc_async', False):
