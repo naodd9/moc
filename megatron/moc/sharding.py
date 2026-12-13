@@ -194,8 +194,16 @@ def _global_expert_load(index: ModelParamIndex,
         ]
         if not specs:
             continue
-        shape = tuple(int(x) for x in specs[0].shape)
-        numel = int(specs[0].numel)
+        spec0 = specs[0]
+        if getattr(spec0, "is_grouped_expert", False):
+            # One grouped AutoEP tensor represents several experts; load is
+            # computed per logical expert, not per grouped tensor.
+            shape = tuple(int(x) for x in spec0.expert_shape)
+            numel = (int(spec0.numel) // int(spec0.grouped_num_local)
+                     if spec0.grouped_num_local else int(spec0.numel))
+        else:
+            shape = tuple(int(x) for x in spec0.shape)
+            numel = int(spec0.numel)
         num_experts = expert_counts.get(layer)
         if num_experts is None:
             num_experts = expert_counts.get(str(layer), 0)

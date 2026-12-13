@@ -118,6 +118,10 @@ def _filter_nested_for_pec(state_dict: Dict[str, Any],
         spec = _lookup_spec(index, full)
         if spec is None or not spec.is_expert:
             result[key] = value
+        elif getattr(spec, "is_grouped_expert", False):
+            if any((spec.layer_idx, int(eid)) in keep
+                   for eid in spec.grouped_expert_ids):
+                result[key] = value
         elif (spec.layer_idx, spec.expert_id) in keep:
             result[key] = value
     return result
@@ -160,6 +164,14 @@ def filter_state_dict_for_pec(state_dict: Dict[str, Any],
         spec = index.specs.get(key)
         if spec is None or not spec.is_expert:
             result[key] = value
+        elif getattr(spec, "is_grouped_expert", False):
+            # A grouped AutoEP tensor holds several experts.  Keep it if any
+            # local expert is selected; partial slicing is handled by the
+            # zero3/AutoEP checkpoint path, not by this state_dict filter.
+            if any(spec.layer_idx is not None
+                   and (spec.layer_idx, eid) in keep
+                   for eid in spec.grouped_expert_ids):
+                result[key] = value
         elif (spec.layer_idx, spec.expert_id) in keep:
             result[key] = value
     return result
@@ -200,7 +212,19 @@ def compute_checkpoint_size(index: ModelParamIndex,
     for spec in index.specs.values():
         if spec.is_expert:
             p_e_total += spec.numel
-            if (spec.layer_idx, spec.expert_id) in keep:
+            if getattr(spec, "is_grouped_expert", False):
+                per_expert = 0
+                if spec.expert_shape:
+                    per_expert = 1
+                    for dim in spec.expert_shape:
+                        per_expert *= int(dim)
+                elif spec.grouped_num_local:
+                    per_expert = int(spec.numel) // int(spec.grouped_num_local)
+                kept = sum(
+                    1 for eid in spec.grouped_expert_ids
+                    if (spec.layer_idx, int(eid)) in keep)
+                p_e_kept += kept * per_expert
+            elif (spec.layer_idx, spec.expert_id) in keep:
                 p_e_kept += spec.numel
         else:
             p_ne += spec.numel

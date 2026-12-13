@@ -60,6 +60,11 @@ def _deepspeed_group_filter(optimizer, model, index, keep):
         experts = set()
         for param in params:
             spec = id_to_spec.get(id(param))
+            if spec is not None and getattr(spec, "is_grouped_expert", False):
+                # A grouped AutoEP tensor cannot be assigned to one expert;
+                # leave this path disabled and keep the complete rank-local
+                # optimizer state instead.
+                return None
             if spec is not None and spec.is_expert:
                 experts.add((spec.layer_idx, spec.expert_id))
         if len(experts) == 1:
@@ -155,6 +160,11 @@ def filter_optimizer_state_dict(optimizer, model, index, selected_by_layer):
     for param_index, state in state_dict.get("state", {}).items():
         name = index_to_name.get(int(param_index))
         spec = index.specs.get(name) if name is not None else None
+        if spec is not None and getattr(spec, "is_grouped_expert", False):
+            # Keep the whole grouped expert state until shard-level PEC
+            # optimizer-state filtering is implemented.
+            filtered["state"][param_index] = state
+            continue
         if spec is not None and spec.is_expert:
             if (spec.layer_idx, spec.expert_id) not in keep:
                 dropped += 1

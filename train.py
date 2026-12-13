@@ -162,60 +162,6 @@ def _find_data_prefix(dataset_path):
     return None
 
 
-def _synthetic_data(save_dir: Path, dataset: str, seq_length: int):
-    """Build a small indexed dataset for smoke runs without external data.
-
-    Only global rank 0 writes; the other ranks wait for the atomically
-    published .bin/.idx pair. This keeps multi-GPU startup race-free.
-    """
-    import time
-    import numpy as np
-    import torch
-
-    safe_name = "".join(
-        c if c.isalnum() or c in "-_" else "_" for c in dataset)
-    prefix = save_dir / "moc_synthetic_data" / (
-        safe_name + "_mmap_text_document")
-    prefix.parent.mkdir(parents=True, exist_ok=True)
-    bin_path = Path(str(prefix) + ".bin")
-    idx_path = Path(str(prefix) + ".idx")
-
-    def _ready():
-        return (bin_path.exists() and idx_path.exists()
-                and bin_path.stat().st_size > 0
-                and idx_path.stat().st_size > 0)
-
-    if _ready():
-        return str(prefix)
-
-    rank = int(os.environ.get(
-        "RANK", os.environ.get("LOCAL_RANK", "0")))
-    if rank != 0:
-        deadline = time.time() + 300
-        while time.time() < deadline:
-            if _ready():
-                return str(prefix)
-            time.sleep(1)
-        raise SystemExit(
-            "Timed out waiting for rank 0 to build synthetic data at {}"
-            .format(prefix))
-
-    tmp_prefix = Path(str(prefix) + ".tmp")
-    from megatron.data.indexed_dataset import MMapIndexedDatasetBuilder
-    builder = MMapIndexedDatasetBuilder(str(tmp_prefix) + ".bin", dtype=np.int64)
-    rng = np.random.default_rng(1234)
-    num_docs = 2048
-    for _ in range(num_docs):
-        tokens = rng.integers(
-            0, 50256, size=seq_length + 1, dtype=np.int64)
-        builder.add_item(torch.from_numpy(tokens))
-        builder.end_document()
-    builder.finalize(str(tmp_prefix) + ".idx")
-    os.replace(str(tmp_prefix) + ".bin", str(bin_path))
-    os.replace(str(tmp_prefix) + ".idx", str(idx_path))
-    return str(prefix)
-
-
 def _default_tokenizer(model_path):
     model_dir = _resolve_path(model_path)
     if model_dir is not None and model_dir.is_dir():
@@ -343,7 +289,12 @@ def _build_native_args(args, unknown, ds_config, ds_stage, data_prefix,
         _add_flag(native, unknown, "--no-pipeline-parallel")
     if max(num_experts) > 1:
         _add(native, unknown, "--moe-expert-parallel-size", args.ep_size)
-        _add_flag(native, unknown, "--create-moe-param-group")
+        # AutoEP packs each rank's local experts into one grouped parameter,
+        # so the per-expert optimizer param-group split used by the native
+        # ZeRO-2 MoE path no longer applies.  Keep the default groups so
+        # DeepSpeed/ZeRO-3 can partition the grouped tensors itself.
+        if ds_stage < 3:
+            _add_flag(native, unknown, "--create-moe-param-group")
         # DeepSpeed's MoE path (including ep_size == 1 and the ZeRO-2
         # fallback) must use GPTModel, not GPTModelPipe.  The pipeline engine
         # does not support DeepSpeed MoE/ZeRO combinations consistently.
@@ -486,7 +437,6 @@ def main():
         print("[train.py] warning: flashdiff options are accepted but not "
               "used by Megatron-DeepSpeed", file=sys.stderr)
 
-    seq_length = args.seq_length or 256
     world_size = int(os.environ.get(
         "WORLD_SIZE", os.environ.get("LOCAL_WORLD_SIZE", "1")))
     data_parallel = max(
@@ -562,14 +512,12 @@ def main():
         from megatron.moc.zero3 import deepspeed_moe_stage3_supported
         if not deepspeed_moe_stage3_supported():
             raise RuntimeError(
-                "MoE with ZeRO-3 is not available for this model layout. "
-                "Installed DeepSpeed %s lacks AutoEP "
-                "(deepspeed.module_inject.auto_ep_layer.AutoEPMoELayer) and "
-                "its engine rejects the native DeepSpeed MoE path with "
-                "'MoE not supported with Stage 3'. Install DeepSpeed >= 0.20.3 "
-                "and migrate Megatron's MoE blocks to AutoEP, or use "
-                "ds_config_moc_zero2.json / ZeRO-2. MOC_STRICT_ZERO3=%s; "
-                "MoC will not silently downgrade the requested stage."
+                "MoE with ZeRO-3 requires DeepSpeed AutoEP, but "
+                "deepspeed.module_inject.auto_ep_layer.AutoEPMoELayer could "
+                "not be imported from the installed DeepSpeed %s. Install "
+                "DeepSpeed >= 0.20.3, or use ds_config_moc_zero2.json / "
+                "ZeRO-2. MOC_STRICT_ZERO3=%s; MoC will not silently "
+                "downgrade the requested stage."
                 % (getattr(__import__("deepspeed"), "__version__", "unknown"),
                    os.environ.get("MOC_STRICT_ZERO3", "0")))
 
@@ -577,15 +525,9 @@ def main():
     if _has_arg(unknown, "--data-path") is False:
         data_prefix = _find_data_prefix(args.dataset_path)
         if data_prefix is None:
-            if args.dataset_path:
-                raise SystemExit(
-                    "Could not find a Megatron .bin/.idx pair under "
-                    "--dataset-path {!r}".format(args.dataset_path))
-            data_prefix = _synthetic_data(
-                save_dir, args.dataset, seq_length)
-            if os.environ.get("RANK", "0") == "0":
-                print("[train.py] warning: no --dataset-path; using synthetic "
-                      "tokens at {}".format(data_prefix), file=sys.stderr)
+            raise SystemExit(
+                "No Megatron .bin/.idx dataset found. Pass --data-path or "
+                "set --dataset-path to a preprocessed dataset prefix.")
 
     default_vocab, default_merge = _default_tokenizer(args.model_path)
     vocab_file = None if _has_arg(unknown, "--vocab-file") else default_vocab
@@ -657,32 +599,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-# ---------------------------------------------------------------------------
-# Example launches
-# ---------------------------------------------------------------------------
-# 1) Synthetic smoke run through the runner (4 GPUs, EP=2, async MoC):
-#      ./run_training.sh --profile gpt-moe_small
-#
-# 2) Real data through the runner:
-#      ./run_training.sh config_moc_4gpu.json
-#    where paths.dataset_path points to a Megatron .bin/.idx prefix such as
-#    /data/wikitext103_text_document.
-#
-# 3) Restart after node failures (healthy nodes are not listed):
-#      MOC_FAILED_NODES="node-7,node-12" MOC_NODE_ID="$(hostname)" \
-#          ./run_training.sh config_moc_4gpu.json
-#
-# 4) Direct deepspeed launch:
-#      deepspeed --include localhost:0,1,2,3 --master_port 29501 train.py \
-#        --dataset wikitext-103 \
-#        --dataset-path /data/wikitext103_text_document \
-#        --model gpt-moe --num-experts 8 --n-embd 256 --n-inner 512 \
-#        --n-head 4 --n-layer 6 --n-positions 512 \
-#        --seq-length 256 --batch-size 1 --gradient-accumulation-steps 1 \
-#        --steps-per-run 200 --base-freq 50 --ep-size 2 \
-#        --save-dir /shared/checkpoints/moe_small_moc \
-#        --deepspeed --deepspeed_config ./ds_config_moc_zero3.json \
-#        --moc-enable --moc-ksnapshot 1 --moc-kpersist 1 \
-#        --moc-sharding-strategy ee_an --moc-two-level --moc-async

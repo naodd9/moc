@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
 # Generic MoE training runner driven by one JSON config.
-# Usage: ./run_training.sh <config.json> | --profile <name>
+# Usage: ./run_training.sh <config.json>
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST_HELPER="$SCRIPT_DIR/tools/write_run_manifest.sh"
 
 # ---- resolve config -------------------------------------------------------
-if [[ "${1:-}" == "--profile" ]]; then
-  PROFILE="${2:?profile name required}"
-  CONFIG=$(mktemp)
-  jq -n --arg p "$PROFILE" \
-    '{model_profile:$p, paths:{models_file:"./models.json", deepspeed_config:"./ds_config_moc_zero3.json"}}' > "$CONFIG"
-else
-  CONFIG="${1:?Usage: $0 <config.json> | --profile <name>}"
-  [[ -f "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
-fi
+CONFIG="${1:?Usage: $0 <config.json>}"
+[[ -f "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 
 # ---- helpers -------------------------------------------------------------
@@ -54,6 +47,10 @@ export LOCAL_WORLD_SIZE=$(getn '.parallelism.num_gpus' '4')
 # ---- paths ---------------------------------------------------------------
 MODEL_PATH=$(get '.paths.model_path? // empty')
 DATASET_PATH=$(get '.paths.dataset_path? // empty')
+if [[ -z "$DATASET_PATH" ]]; then
+  echo "paths.dataset_path must point to a preprocessed Megatron .bin/.idx prefix" >&2
+  exit 1
+fi
 CONFIG_FILE=$(getn '.paths.deepspeed_config' './ds_config_moc_zero3.json')
 SAVE_DIR=$(getn '.paths.save_dir' './checkpoints/moe_run')
 LOG_DIR=$(getn '.paths.log_dir' '/dev/shm/flashdiff_logs')

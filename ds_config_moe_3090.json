@@ -1,12 +1,12 @@
 {
-  "train_micro_batch_size_per_gpu": 2,
+  "train_micro_batch_size_per_gpu": 1,
   "gradient_accumulation_steps": 1,
-  "train_batch_size": 8,
+  "train_batch_size": 4,
   "steps_per_print": 10,
   "optimizer": {
     "type": "AdamW",
     "params": {
-      "lr": 0.0005,
+      "lr": 0.0001,
       "betas": [
         0.9,
         0.999
@@ -19,13 +19,21 @@
     "stage": 3,
     "overlap_comm": true,
     "contiguous_gradients": true,
-    "stage3_max_live_parameters": 1000000000.0,
-    "stage3_max_reuse_distance": 1000000000.0,
-    "stage3_prefetch_bucket_size": 100000000.0,
-    "stage3_param_persistence_threshold": 100000.0,
-    "stage3_gather_16bit_weights_on_model_save": false
+    "reduce_scatter": true,
+    "reduce_bucket_size": 500000000,
+    "stage3_prefetch_bucket_size": 50000000,
+    "stage3_param_persistence_threshold": 100000,
+    "stage3_gather_16bit_weights_on_model_save": false,
+    "stage3_max_live_parameters": 500000000,
+    "stage3_max_reuse_distance": 1000000000,
+    "offload_optimizer": {
+      "device": "cpu",
+      "pin_memory": true,
+      "ratio": 1.0
+    }
   },
   "zero_allow_untested_optimizer": true,
+  "zero_force_ds_cpu_optimizer": true,
   "fp16": {
     "enabled": true,
     "loss_scale": 0,
@@ -33,5 +41,25 @@
     "loss_scale_window": 1000,
     "hysteresis": 2,
     "min_loss_scale": 1
+  },
+  "expert_parallel": {
+    "enabled": true,
+    "autoep_size": 4,
+    "expert_tensor_parallel_size": 1,
+    "comm_backend": "comm",
+    "use_grouped_mm": false,
+    "async_split_plan": false,
+    "score_apply": "post",
+    "combine_impl": "auto",
+    "row_weighting_impl": "auto",
+    "moe_layer_pattern": ".*\\.mlp$",
+    "expert_pattern": "experts",
+    "router_pattern": "gate",
+    "preset_model": null,
+    "top_k": 2,
+    "expert_activation": "swiglu",
+    "expert_w1": "gate_proj",
+    "expert_w2": "down_proj",
+    "expert_w3": "up_proj"
   }
 }

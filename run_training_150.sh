@@ -13,6 +13,11 @@ fi
 [[ -f "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 command -v deepspeed >/dev/null 2>&1 || { echo "deepspeed is required" >&2; exit 1; }
+DATASET_PATH="${DATASET_PATH:-}"
+if [[ -z "$DATASET_PATH" ]]; then
+    echo "DATASET_PATH must point to a preprocessed Megatron .bin/.idx prefix" >&2
+    exit 1
+fi
 
 EFFECTIVE="$CONFIG"
 get()  { jq -r "$1 // empty" "$EFFECTIVE"; }
@@ -67,6 +72,7 @@ TRAIN_CMD=(
   train.py
   --deepspeed --deepspeed_config "$CONFIG_FILE"
   --dataset wikitext-103
+  --dataset-path "$DATASET_PATH"
   --moe-size tiny
   --seq-length 256
   --lr 0.0005

@@ -72,6 +72,21 @@
     "dense_ffn": 2048,
     "expert_ffn": 2048
   },
+  "gpt2-xl_moe": {
+    "n_embd": 1600,
+    "n_inner": 6400,
+    "n_head": 25,
+    "n_layer": 48,
+    "n_positions": 1024,
+    "activation_function": "gelu",
+    "num_experts": 8,
+    "top_k": 2,
+    "moe_every_n": 2,
+    "capacity_factor": 1.25,
+    "aux_loss_weight": 0.0,
+    "dense_ffn": 6400,
+    "expert_ffn": 6400
+  },
   "gpt-moe_large": {
     "n_embd": 768,
     "n_inner": 3072,

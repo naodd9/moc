@@ -74,7 +74,19 @@ def _expert_container_size(module: Any) -> Optional[int]:
         return None
 
 
+def _is_autoep_module(module: Any) -> bool:
+    """Structural AutoEP detection without importing the adapter (cycle-free)."""
+    if getattr(module, "_is_autoep_layer", False):
+        return True
+    experts = getattr(module, "experts", None)
+    return (experts is not None
+            and getattr(module, "num_local_experts", None) is not None
+            and all(hasattr(experts, name) for name in ("w1", "w2", "w3")))
+
+
 def _is_moe_module(module: Any) -> bool:
+    if _is_autoep_module(module):
+        return True
     n_local = _attr_chain(module, "num_local_experts", None)
     local_ids = _attr_chain(module, "local_expert_indices", None)
     if n_local is not None and local_ids is not None:

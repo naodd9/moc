@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
 
+from .autoep import autoep_expert_key, load_autoep_grouped_experts
 from .index import MoCIndex
 from .parallel_state import MoCParallelState, unwrap_model
 from .sharding import ShardingPlan, build_sharding_plan
@@ -278,6 +279,8 @@ def _load_tmpfs_snapshot(shm_root: Optional[str],
             "_loaded_path": path,
             "zero3": bool(data.get("zero3", False)),
             "zero3_shards": data.get("zero3_shards", {}) or {},
+            "autoep_experts": data.get("autoep_experts", {}) or {},
+            "autoep_expert_slices": data.get("autoep_expert_slices", {}) or {},
         }
     return None
 
@@ -408,6 +411,12 @@ def _fill_from_older_versions(payload: Dict[str, Any],
     cache: Dict[str, Any] = {}
     zero3_shards = payload.get("zero3_shards") or {}
     payload["zero3_shards"] = zero3_shards
+    autoep_experts = payload.get("autoep_experts") or {}
+    payload["autoep_experts"] = autoep_experts
+    autoep_slices = payload.get("autoep_expert_slices") or {}
+    payload["autoep_expert_slices"] = autoep_slices
+    autoep_sources = payload.get("autoep_expert_sources") or {}
+    payload["autoep_expert_sources"] = autoep_sources
     sources = payload.get("zero3_shard_sources") or {}
     payload["zero3_shard_sources"] = sources
     incompatible = payload.get("zero3_incompatible_shards") or []
@@ -519,10 +528,65 @@ def _fill_from_older_versions(payload: Dict[str, Any],
             return 1
         return 0
 
+    def _try_fill_autoep(key: str, expected_shape) -> int:
+        """Fill one logical AutoEP expert slice from an older checkpoint."""
+        if key in autoep_experts:
+            return 0
+        candidates = [
+            entry for entry in entries
+            if entry.key == key
+            and (current_iteration <= 0
+                 or entry.iteration < current_iteration)
+        ]
+        candidates.sort(key=lambda e: (
+            -int(e.iteration), 0 if e.kind == "shard" else 1))
+        for entry in candidates:
+            path = entry.path
+            if not path or not os.path.exists(path):
+                continue
+            if path not in cache:
+                try:
+                    cache[path] = torch.load(
+                        path, map_location="cpu", weights_only=False)
+                except Exception:
+                    cache[path] = None
+            old = cache[path]
+            if not isinstance(old, dict):
+                continue
+            old_autoep = old.get("autoep_experts") or {}
+            tensor = old_autoep.get(key)
+            if not torch.is_tensor(tensor):
+                continue
+            if expected_shape and tuple(tensor.shape) != tuple(
+                    int(x) for x in expected_shape):
+                continue
+            autoep_experts[key] = tensor
+            old_meta = old.get("autoep_expert_slices") or {}
+            metadata = old_meta.get(key)
+            if isinstance(metadata, dict):
+                autoep_slices[key] = metadata
+            autoep_sources[key] = {
+                "iteration": int(entry.iteration),
+                "path": path,
+                "kind": entry.kind,
+            }
+            return 1
+        return 0
+
     for layer, expert_ids in (missing or {}).items():
         for expert_id in expert_ids:
             for key in index.expert_keys(layer, expert_id):
                 copied += _try_fill(key)
+            # AutoEP grouped experts: search older checkpoints for the
+            # logical ``param::expert::id`` slices that were intentionally
+            # not selected in the latest checkpoint.
+            if getattr(index, "autoep_layouts", None):
+                layout = index.autoep_layouts.get(int(layer))
+                if layout is not None and layout.owns(int(expert_id)):
+                    for proj, name in layout.projection_names.items():
+                        key = autoep_expert_key(name, int(expert_id))
+                        copied += _try_fill_autoep(
+                            key, layout.expert_shapes.get(proj))
 
     # Restarted nodes may also be missing a non-expert bucket they own in the
     # canonical snapshot plan.
@@ -767,6 +831,8 @@ def load_two_level(model, optimizer, index, plan: Optional[ShardingPlan],
         # local partition buffers. No broadcast/all-gather, so ZeRO-3 shards
         # are never combined across different EP groups.
         load_local_shards(model, payload, index=index, pstate=pstate)
+        load_autoep_grouped_experts(
+            model, payload, index=index, pstate=pstate)
     else:
         broadcast_non_expert(model, index, plan, pstate, payload)
         gather_expert_slices(model, index, plan, pstate, payload, ep_groups)

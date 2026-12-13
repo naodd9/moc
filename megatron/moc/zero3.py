@@ -370,6 +370,11 @@ def collect_local_shards(model: Any, selection: Optional[Dict[int, list]] = None
     metadata: Dict[str, Dict[str, Any]] = {}
     for name, param in root.named_parameters():
         spec = index.specs.get(name) if index is not None else None
+        if spec is not None and getattr(spec, "is_grouped_expert", False):
+            # Grouped AutoEP experts are saved as logical slices by
+            # ``collect_autoep_grouped_experts``; never store the whole
+            # grouped ds_tensor here.
+            continue
         if spec is not None and spec.is_expert:
             if (spec.layer_idx, spec.expert_id) not in keep:
                 continue
@@ -448,20 +453,16 @@ def load_local_shards(model: Any, payload: Dict[str, Any],
 
 
 def deepspeed_moe_stage3_supported() -> bool:
-    """Return True only when this repository can train MoE with ZeRO-3.
+    """Return True when DeepSpeed can run this repo's MoE with ZeRO-3.
 
-    Installed DeepSpeed 0.16.4 lacks AutoEP and rejects native DeepSpeed MoE
-    with ``MoE not supported with Stage 3``.  DeepSpeed >= 0.20.3 provides
-    AutoEP, but this repository still builds native ``deepspeed.moe`` blocks,
-    so MoE + ZeRO-3 remains unsupported until those blocks are migrated.
+    The native ``deepspeed.moe`` path is still rejected by the engine at
+    stage 3, but this repository routes MoE blocks through AutoEP when
+    ``zero_stage == 3``.  AutoEP is the supported path: it is detected and
+    replaced during ``deepspeed.initialize`` and then partitioned by ZeRO-3.
+    The presence of ``AutoEPMoELayer`` is therefore sufficient; the native
+    MoE rejection message is no longer a blocker.
     """
     try:
-        import deepspeed
-        from deepspeed.runtime.engine import DeepSpeedEngine
-        import inspect
-        src = inspect.getsource(DeepSpeedEngine._configure_zero_optimizer)
-        if "MoE not supported with Stage 3" in src:
-            return False
         from deepspeed.module_inject.auto_ep_layer import AutoEPMoELayer  # noqa: F401
         return True
     except Exception:

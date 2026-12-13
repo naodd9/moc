@@ -5,6 +5,17 @@ strategies, fully sharded checkpointing, two-level (snapshot/persist) checkpoint
 management, PLT tracking, Dynamic-K adjustment and partial recovery helpers.
 """
 
+from .autoep import (
+    AutoEPExpertLayout,
+    autoep_expert_key,
+    autoep_expert_keys,
+    autoep_slice_metadata,
+    collect_autoep_grouped_experts,
+    collect_autoep_layouts,
+    is_autoep_module,
+    load_autoep_grouped_experts,
+    parse_autoep_expert_key,
+)
 from .expert_selection import (
     ExpertSelector,
     SequentialExpertSelector,
@@ -94,6 +105,15 @@ from .async_checkpoint import AsyncCheckpointManager
 from .fault_detector import FaultDetector
 
 __all__ = [
+    "AutoEPExpertLayout",
+    "autoep_expert_key",
+    "autoep_expert_keys",
+    "autoep_slice_metadata",
+    "collect_autoep_grouped_experts",
+    "collect_autoep_layouts",
+    "is_autoep_module",
+    "load_autoep_grouped_experts",
+    "parse_autoep_expert_key",
     "ExpertSelector",
     "SequentialExpertSelector",
     "LoadAwareExpertSelector",

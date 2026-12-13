@@ -134,6 +134,18 @@ def initialize_moc(args, model, optimizer) -> None:
     """Finalize the plan using the resolved strategy and optional layer sizes."""
     if not ensure_moc_runtime(args, model, optimizer):
         return
+    layouts = getattr(getattr(args, "moc_index", None), "autoep_layouts", {})
+    if layouts:
+        try:
+            import torch.distributed as dist
+            rank = dist.get_rank() if dist.is_initialized() else 0
+        except Exception:
+            rank = 0
+        if rank == 0:
+            print(
+                "[MoC-AutoEP] MoC runtime initialized for {} AutoEP layers "
+                "(grouped dim 0); PEC uses gathered expert slices.".format(
+                    len(layouts)), flush=True)
 
     pec = args.moc_pec
     selection = args.moc_current_selection
@@ -291,6 +303,22 @@ def moc_start_snapshot(args, model, optimizer, iteration: int,
     before the next optimizer step.
     """
     if not getattr(args, 'moc_enable', False):
+        return None
+    layouts = getattr(getattr(args, 'moc_index', None), 'autoep_layouts', {})
+    if layouts:
+        # Async snapshots copy rank-local ds_tensor shards and cannot express
+        # partial grouped experts.  Fall back to the synchronous sharded save,
+        # which stores gathered per-expert slices.
+        try:
+            import torch.distributed as dist
+            rank = dist.get_rank() if dist.is_initialized() else 0
+        except Exception:
+            rank = 0
+        if rank == 0:
+            print("[MoC-AutoEP] async snapshot disabled for grouped experts; "
+                  "using synchronous sharded save", flush=True)
+        from megatron.checkpointing import save_checkpoint
+        save_checkpoint(iteration, model, optimizer, opt_param_scheduler)
         return None
 
     prepare_moc_save(args, model, iteration)

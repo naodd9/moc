@@ -1013,44 +1013,6 @@ class _AutoEPZero3Source(torch.nn.Module):
         ])
 
 
-class _MegatronAutoEPZero3MoE(torch.nn.Module):
-    """Megatron-facing wrapper around DeepSpeed AutoEP for ZeRO-3."""
-
-    def __init__(self, autoep_layer, hidden_size, num_experts, ep_size):
-        super().__init__()
-        self.autoep = autoep_layer
-        self.hidden_size = int(hidden_size)
-        self.num_experts = int(num_experts)
-        self.ep_size = int(ep_size)
-        self.ep_rank = int(getattr(autoep_layer, "ep_rank", 0))
-        self.num_local_experts = int(
-            getattr(autoep_layer, "num_local_experts", num_experts // ep_size))
-        self.local_expert_indices = list(range(
-            self.ep_rank * self.num_local_experts,
-            self.ep_rank * self.num_local_experts + self.num_local_experts))
-        self.experts = getattr(autoep_layer, "experts", None)
-        self.gate = getattr(autoep_layer, "router", None)
-        self.deepspeed_moe = autoep_layer
-        self.router = getattr(autoep_layer, "router", None)
-        self.use_residual = False
-
-    def get_token_counts(self):
-        tensor = getattr(self.autoep, "tokens_per_expert", None)
-        if tensor is None:
-            return None
-        return [int(x) for x in tensor.detach().reshape(-1).tolist()]
-
-    def forward(self, hidden_states):
-        # Megatron uses [seq, batch, hidden]; AutoEP uses [batch, seq, hidden].
-        original_shape = hidden_states.shape
-        transposed = hidden_states.permute(1, 0, 2).contiguous()
-        output = self.autoep(transposed)
-        output = output.permute(1, 0, 2).contiguous()
-        moe_loss = torch.zeros(
-            (), device=hidden_states.device, dtype=hidden_states.dtype)
-        return output, moe_loss, None
-
-
 def _build_zero3_moe(args, config, num_experts,
                      enable_expert_tensor_parallelism):
     """Source MoE module consumed by DeepSpeed AutoEP under ZeRO-3.
@@ -1085,6 +1047,19 @@ def _build_zero3_moe(args, config, num_experts,
 class _MegatronAutoEPZero3MoE(
         __import__("deepspeed.module_inject.auto_ep_layer", fromlist=["AutoEPMoELayer"]).AutoEPMoELayer):
     """AutoEP replacement with Megatron tensor layout and return contract."""
+
+    @property
+    def local_expert_indices(self):
+        # AutoEP assigns a contiguous block of global experts to each EP rank.
+        start = int(getattr(self, "ep_rank", 0)) * int(
+            self.num_local_experts)
+        return list(range(start, start + int(self.num_local_experts)))
+
+    def get_token_counts(self):
+        tensor = getattr(self, "tokens_per_expert", None)
+        if tensor is None:
+            return None
+        return [int(x) for x in tensor.detach().reshape(-1).tolist()]
 
     def forward(self, hidden_states):
         original = hidden_states

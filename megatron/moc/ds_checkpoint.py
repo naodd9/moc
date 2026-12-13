@@ -11,6 +11,11 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from .autoep import (
+    autoep_checkpoint_summary,
+    collect_autoep_grouped_experts,
+    load_autoep_grouped_experts,
+)
 from .optimizer_state import filter_optimizer_state_dict
 from .parallel_state import MoCParallelState, unwrap_model
 from .sharding import ShardingPlan
@@ -85,9 +90,15 @@ def save_moc_sharded(iteration: int,
 
     zero3 = zero3_enabled(model, args)
     zero3_shards: Dict[str, Any] = {}
+    autoep_experts: Dict[str, Any] = {}
+    autoep_slices: Dict[str, Dict[str, Any]] = {}
     if zero3:
         local_model, zero3_shards = collect_local_shards(
             model, selected_by_layer, index=index, pstate=pstate)
+        # AutoEP keeps its local experts in grouped tensors.  Gather each
+        # selected grouped tensor and store only the selected expert slices.
+        autoep_experts, autoep_slices = collect_autoep_grouped_experts(
+            model, index, selected_by_layer, pstate=pstate)
     else:
         model_state = _select_state_dict(model, args)
         local_model = _local_shards(plan, pstate, model_state)
@@ -99,6 +110,11 @@ def save_moc_sharded(iteration: int,
     else:
         optimizer_state, dropped = {}, 0
 
+    if isinstance(metadata, dict) and autoep_slices:
+        metadata = dict(metadata)
+        metadata["autoep_experts"] = autoep_checkpoint_summary(
+            index, selected_by_layer)
+        metadata["autoep_expert_slices"] = autoep_slices
     payload = {
         "iteration": iteration,
         "model": local_model,
@@ -110,6 +126,8 @@ def save_moc_sharded(iteration: int,
         "pp_rank": pstate.pp_rank,
         "zero3": bool(zero3),
         "zero3_shards": zero3_shards,
+        "autoep_experts": autoep_experts,
+        "autoep_expert_slices": autoep_slices,
     }
     path = shard_filename(directory, pstate)
     tmp = path + ".tmp"
@@ -128,6 +146,15 @@ def save_moc_sharded(iteration: int,
         keys = {
             key: {"dim": shard.dim, "start": shard.start, "end": shard.end}
             for key, shard in plan.assignments.get(pstate.dp_rank, {}).items()
+        }
+    # AutoEP logical slices live in ``payload['autoep_experts']``.  Index them
+    # so recovery can search older iterations for a missing expert.
+    for key, info in autoep_slices.items():
+        keys[key] = {
+            "dim": int(info.get("grouped_dim", 0)),
+            "start": int(info.get("local_index", 0)),
+            "end": int(info.get("local_index", 0)) + 1,
+            "autoep": True,
         }
     index_entry = {
         "iteration": iteration,
@@ -217,6 +244,8 @@ def reconstruct_model(model, index, plan: ShardingPlan,
             "without conversion")
     if payload_zero3:
         load_local_shards(model, local_payload, index=index, pstate=pstate)
+        load_autoep_grouped_experts(
+            model, local_payload, index=index, pstate=pstate)
         return
     from .recovery import broadcast_non_expert, gather_expert_slices
     broadcast_non_expert(

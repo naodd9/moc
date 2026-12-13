@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .autoep import collect_autoep_layouts
 from .parallel_state import (
     get_local_expert_indices,
     get_num_experts,
@@ -32,6 +33,14 @@ class ParamSpec:
     is_expert: bool
     numel: int
     shape: Tuple[int, ...]
+    # AutoEP stores local experts in one grouped tensor whose dim 0 is the
+    # expert dimension.  ``expert_id``/``local_expert_id`` stay None for such
+    # a spec because it represents several logical experts at once.
+    is_grouped_expert: bool = False
+    grouped_dim: Optional[int] = None
+    grouped_num_local: Optional[int] = None
+    grouped_expert_ids: List[int] = field(default_factory=list)
+    expert_shape: Tuple[int, ...] = ()
 
 
 @dataclass
@@ -55,6 +64,8 @@ class ModelParamIndex:
         self._names_by_layer_expert: Dict[Tuple[int, int], List[str]] = {}
         self._buckets: List[ShardBucket] = []
         self._moe_module_names: List[str] = []
+        self.autoep_layouts = collect_autoep_layouts(self.model)
+        self._grouped_specs: Dict[str, ParamSpec] = {}
         self._build()
 
     # ------------------------------------------------------------------ build
@@ -79,11 +90,44 @@ class ModelParamIndex:
 
         self.moe_layer_indices = sorted(set(self.moe_layer_indices))
 
+        # AutoEP grouped expert tensors: one parameter serves several logical
+        # experts, so build the layer/expert map from the adapter rather than
+        # from ``experts.<id>`` names.
+        grouped_by_name: Dict[str, Tuple[Any, str]] = {}
+        for layer_idx, layout in self.autoep_layouts.items():
+            self.moe_layer_indices.append(layer_idx)
+            self.experts_per_layer[layer_idx] = int(layout.num_experts)
+            for proj, param_name in layout.projection_names.items():
+                grouped_by_name[param_name] = (layout, proj)
+        self.moe_layer_indices = sorted(set(self.moe_layer_indices))
+
         for name, param in named_params.items():
             layer_idx = self._layer_of(name)
             is_expert = False
             expert_id = None
             local_id = None
+
+            grouped = grouped_by_name.get(name)
+            if grouped is not None:
+                layout, projection = grouped
+                spec = ParamSpec(
+                    name=name, layer_idx=layout.layer_idx, expert_id=None,
+                    local_expert_id=None, is_expert=True,
+                    numel=param_full_numel(param),
+                    shape=param_full_shape(param),
+                    is_grouped_expert=True,
+                    grouped_dim=layout.grouped_dim,
+                    grouped_num_local=layout.num_local_experts,
+                    grouped_expert_ids=list(layout.local_expert_indices),
+                    expert_shape=tuple(
+                        layout.expert_shapes.get(projection, ())),
+                )
+                self.specs[name] = spec
+                self._grouped_specs[name] = spec
+                for eid in layout.local_expert_indices:
+                    self._names_by_layer_expert.setdefault(
+                        (layout.layer_idx, eid), []).append(name)
+                continue
 
             for prefix, (moe_layer, _n_experts, local_ids) in moe_prefix.items():
                 if name != prefix and not name.startswith(prefix + "."):
@@ -161,6 +205,24 @@ class ModelParamIndex:
     # ---------------------------------------------------------------- queries
     def expert_keys(self, layer_idx: int, expert_id: int) -> List[str]:
         return list(self._names_by_layer_expert.get((layer_idx, expert_id), []))
+
+    def is_grouped_expert_key(self, name: str) -> bool:
+        return name in self._grouped_specs
+
+    def grouped_expert_specs(self) -> List[ParamSpec]:
+        return list(self._grouped_specs.values())
+
+    def autoep_layout(self, layer_idx: int):
+        return self.autoep_layouts.get(int(layer_idx))
+
+    def autoep_expert_keys(self, layer_idx: int, expert_id: int) -> List[str]:
+        """Payload keys (``param::expert::id``) for an AutoEP expert."""
+        layout = self.autoep_layout(layer_idx)
+        if layout is None or not layout.owns(int(expert_id)):
+            return []
+        from .autoep import autoep_expert_key
+        return [autoep_expert_key(name, int(expert_id))
+                for name in layout.projection_names.values()]
 
     def iter_expert_keys(self) -> Iterable[Tuple[int, int, str]]:
         for (layer_idx, expert_id), names in self._names_by_layer_expert.items():

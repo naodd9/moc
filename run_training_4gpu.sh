@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 MANIFEST_HELPER="$SCRIPT_DIR/tools/write_run_manifest.sh"
 
 if [[ -x /home/naod/miniconda3/envs/naod_env/bin/deepspeed ]]; then
@@ -12,6 +13,11 @@ CONFIG="${1:-config_moc_150.json}"
 [[ -f "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
 command -v deepspeed >/dev/null 2>&1 || { echo "deepspeed is required" >&2; exit 1; }
+DATASET_PATH="${DATASET_PATH:-}"
+if [[ -z "$DATASET_PATH" ]]; then
+    echo "DATASET_PATH must point to a preprocessed Megatron .bin/.idx prefix" >&2
+    exit 1
+fi
 
 EFFECTIVE="$CONFIG"
 get()  { jq -r "$1 // empty" "$EFFECTIVE"; }
@@ -30,6 +36,8 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.6}"
 export NCCL_IB_DISABLE=1
+export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
+export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-0}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
@@ -40,43 +48,41 @@ LOG_DIR=$(getn '.paths.log_dir' './checkpoints/moc_logs')
 mkdir -p "$SAVE_DIR" "$LOG_DIR"
 RUN_ID="$(date +%Y%m%d_%H%M%S)"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
-CONFIG_FILE="./ds_config_moc_zero3.json"
+CONFIG_FILE="./ds_config_moe_3090.json"
 TP_SIZE=1
 PP_SIZE=1
 EP_SIZE=4
 ZERO_STAGE=$(jq -r '.zero_optimization.stage // empty' "$CONFIG_FILE" 2>/dev/null || true)
 DP_SIZE=$((NUM_GPUS / (TP_SIZE * PP_SIZE)))
 if [[ "$(jq -r '._moc_status // empty' "$CONFIG_FILE" 2>/dev/null || true)" == "deprecated" ]]; then
-    echo "WARNING: $CONFIG_FILE is a deprecated ZeRO-2 fallback; prefer ds_config_moc_zero3.json" >&2
+    echo "WARNING: $CONFIG_FILE is a deprecated ZeRO-2 fallback; prefer ds_config_moe_3090.json" >&2
 fi
 "$MANIFEST_HELPER" "$SAVE_DIR/run_manifest.json" \
     "run_training_4gpu.sh" "$RUN_ID" "$ZERO_STAGE" "$NUM_GPUS" "$EP_SIZE" \
     "$TP_SIZE" "$PP_SIZE" "$DP_SIZE" "true" "$CONFIG_FILE" "disabled"
 echo "[run_manifest] zero_stage=${ZERO_STAGE:-unknown} world=$NUM_GPUS dp=$DP_SIZE ep=$EP_SIZE tp=$TP_SIZE pp=$PP_SIZE manifest=$SAVE_DIR/run_manifest.json"
 
-export MOC_ENABLE=true MOC_TWO_LEVEL=true MOC_ASYNC=true
+export MOC_STRICT_ZERO3=1
+export MOC_ENABLE=true MOC_TWO_LEVEL=false MOC_ASYNC=false
 export MOC_K_SNAPSHOT=1 MOC_K_PERSIST=1
-export MOC_SHARDING_STRATEGY=ee_an MOC_SELECTION=sequential
+export MOC_SHARDING_STRATEGY=ee_en MOC_SELECTION=sequential
 export MOC_PLT_THRESHOLD=0.0375
-
-export MOC_RAM_ROOT="${MOC_RAM_ROOT:-/dev/shm/moc_staging}"
-export MOC_DISK_ROOT="${MOC_DISK_ROOT:-./checkpoints/moc_shm}"
-mkdir -p "$MOC_RAM_ROOT" "$MOC_DISK_ROOT"
 
 TRAIN_CMD=(
     deepspeed --num_gpus "$NUM_GPUS" --master_port "$MASTER_PORT"
     train.py
     --deepspeed --deepspeed_config "$CONFIG_FILE"
     --dataset wikitext-103
+    --dataset-path "$DATASET_PATH"
     --model-path /home/shujie/models/gpt2-xl
     --seq-length 512
     --lr 1e-4
     --ep-size "$EP_SIZE"
-    --num-experts 4
+    --num-experts 8
     --no-pipeline-parallel
     --moe-top-k 2
     --moe-every-n 2
-    --aux-loss-weight 0.01
+    --aux-loss-weight 0.0
     --batch-size 1
     --gradient-accumulation-steps 1
     --steps-per-run 99
@@ -89,11 +95,9 @@ TRAIN_CMD=(
     --moc-enable
     --moc-ksnapshot 1
     --moc-kpersist 1
-    --moc-sharding-strategy ee_an
+    --moc-sharding-strategy ee_en
     --moc-selection sequential
     --moc-plt-threshold 0.0375
-    --moc-two-level
-    --moc-async
     --no-masked-softmax-fusion
     --no-gradient-accumulation-fusion
     --n-layer 48
