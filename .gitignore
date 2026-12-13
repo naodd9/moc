@@ -23,3 +23,5 @@ logs
 bookcorpus_data/
 # Training outputs
 checkpoints/
+# Kilo
+.kilo/
