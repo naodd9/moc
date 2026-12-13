@@ -16,14 +16,17 @@ from .expert_selection import (
 )
 from .parallel_state import (
     MoCParallelState,
+    get_local_expert_indices,
     get_parallel_state,
     iter_moe_modules,
+    local_to_global_expert_indices,
     unwrap_model,
 )
 from .param_index import ModelParamIndex, ParamSpec, ShardBucket
 from .pec import (
     PartialExpertsCheckpointer,
     PECMetadata,
+    canonical_union_selection,
     compute_checkpoint_size,
     filter_state_dict_for_pec,
     is_expert_param,
@@ -61,6 +64,7 @@ from .dynamic_k import DynamicKManager
 from .token_accounting import TokenAccounting
 from .adaptive_k import choose_ksnapshot, choose_kpersist
 from .recovery import (
+    MoCCheckpointFormatError,
     missing_expert_ids_from_metadata,
     missing_expert_ids_from_state,
     missing_experts_per_layer,
@@ -98,6 +102,8 @@ __all__ = [
     "sequential_select",
     "load_aware_select",
     "MoCParallelState",
+    "get_local_expert_indices",
+    "local_to_global_expert_indices",
     "get_parallel_state",
     "iter_moe_modules",
     "unwrap_model",
@@ -106,6 +112,7 @@ __all__ = [
     "ShardBucket",
     "PartialExpertsCheckpointer",
     "PECMetadata",
+    "canonical_union_selection",
     "compute_checkpoint_size",
     "filter_state_dict_for_pec",
     "is_expert_param",
@@ -137,6 +144,7 @@ __all__ = [
     "PLTTracker",
     "DynamicKManager",
     "TokenAccounting",
+    "MoCCheckpointFormatError",
     "missing_expert_ids_from_metadata",
     "missing_expert_ids_from_state",
     "missing_experts_per_layer",

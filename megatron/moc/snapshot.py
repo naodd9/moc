@@ -27,6 +27,11 @@ from .two_level_manager import (
     CheckpointBuffer,
     TripleBufferManager,
 )
+from .zero3 import (
+    require_local_shard,
+    shard_metadata,
+    zero3_enabled,
+)
 
 
 class _CpuEvent:
@@ -141,13 +146,18 @@ class SnapshotEngine:
                        snapshot_selection: Dict[int, List[int]],
                        persist_selection: Dict[int, List[int]],
                        client_state: Dict[str, Any],
-                       optimizer=None) -> CheckpointBuffer:
+                       optimizer=None,
+                       moc_metadata: Optional[Dict[str, Any]] = None
+                       ) -> CheckpointBuffer:
         """Start the async GPU->CPU copy and return the reserved buffer."""
         buf = self.buffers.acquire_snapshot_buffer(block=True)
         buf.iteration = iteration
         buf.snapshot_selection = snapshot_selection
         buf.persist_selection = persist_selection
         buf.client_state = dict(client_state or {})
+        if moc_metadata is None:
+            moc_metadata = buf.client_state.get("moc_metadata")
+        buf.moc_metadata = dict(moc_metadata or {})
         buf.k_snapshot = self.k_snapshot
         buf.k_persist = self.k_persist
         buf._t0 = time.perf_counter()
@@ -168,18 +178,38 @@ class SnapshotEngine:
                 buf.error = str(exc)
 
         selected = _selection_set(snapshot_selection)
+        zero3 = zero3_enabled(self.model)
+        buf.zero3 = bool(zero3)
         stream = self._stream
         try:
             with self._stream_context(stream):
-                for name, param in self.model.named_parameters():
-                    shard = self.plan.owns(self.pstate.dp_rank, name)
-                    if shard is None or not self._selected(name, selected):
-                        continue
-                    src = shard.slice(param.detach())
-                    dst = self._allocate_pinned(src)
-                    self._copy_async(src, dst)
-                    buf.tensors[name] = dst
-                    buf.pinned[name] = dst
+                if zero3:
+                    # Option A: snapshot the rank-local ZeRO-3 `ds_tensor`
+                    # partition. No collective and no full-model gather, so
+                    # this is safe with Expert Parallelism and cannot OOM.
+                    for name, param in self.model.named_parameters():
+                        if not self._selected(name, selected):
+                            continue
+                        src = require_local_shard(param, name)
+                        dst = self._allocate_pinned(src)
+                        self._copy_async(src, dst)
+                        buf.tensors[name] = dst
+                        buf.pinned[name] = dst
+                        buf.zero3_shards[name] = shard_metadata(
+                            param,
+                            fallback_rank=self.pstate.dp_rank,
+                            fallback_world=self.pstate.dp_size,
+                        )
+                else:
+                    for name, param in self.model.named_parameters():
+                        shard = self.plan.owns(self.pstate.dp_rank, name)
+                        if shard is None or not self._selected(name, selected):
+                            continue
+                        src = shard.slice(param.detach())
+                        dst = self._allocate_pinned(src)
+                        self._copy_async(src, dst)
+                        buf.tensors[name] = dst
+                        buf.pinned[name] = dst
 
             event = self._new_event()
             event.record(stream)
@@ -222,8 +252,9 @@ class SnapshotEngine:
         """Write the K_snapshot set to node-local tmpfs atomically."""
         path = os.path.join(
             self.shm_root,
-            "snapshot_dp{:04d}_iter{:07d}_{}.pt".format(
-                self.pstate.dp_rank, buf.iteration,
+            "snapshot_dp{:04d}_tp{:04d}_pp{:04d}_iter{:07d}_{}.pt".format(
+                self.pstate.dp_rank, self.pstate.tp_rank,
+                self.pstate.pp_rank, buf.iteration,
                 uuid.uuid4().hex[:8]),
         )
         tmp = path + ".tmp"
@@ -233,16 +264,24 @@ class SnapshotEngine:
             "tensors": buf.tensors,
             "optimizer": buf.optimizer_state,
             "client_state": buf.client_state,
+            "moc_metadata": dict(getattr(buf, "moc_metadata", {}) or {}),
+            "dp_rank": self.pstate.dp_rank,
+            "tp_rank": self.pstate.tp_rank,
+            "pp_rank": self.pstate.pp_rank,
+            "zero3": bool(getattr(buf, "zero3", False)),
+            "zero3_shards": getattr(buf, "zero3_shards", {}),
         }, tmp)
         os.replace(tmp, path)
         buf.snapshot_path = path
         self._cleanup_shm()
 
     def _cleanup_shm(self) -> None:
-        """Keep only the most recent tmpfs snapshots for this DP rank."""
+        """Keep only recent tmpfs snapshots for this (dp, tp, pp) rank."""
         pattern = os.path.join(
             self.shm_root,
-            "snapshot_dp{:04d}_*.pt".format(self.pstate.dp_rank),
+            "snapshot_dp{:04d}_tp{:04d}_pp{:04d}_*.pt".format(
+                self.pstate.dp_rank, self.pstate.tp_rank,
+                self.pstate.pp_rank),
         )
         files = sorted(glob.glob(pattern), key=os.path.getmtime)
         keep = max(3, self.buffers.num_buffers)

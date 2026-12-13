@@ -10,7 +10,12 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import torch
 
-from .parallel_state import _attr_chain, iter_moe_modules, unwrap_model
+from .parallel_state import (
+    _attr_chain,
+    get_local_expert_indices,
+    iter_moe_modules,
+    unwrap_model,
+)
 
 
 class TokenAccounting:
@@ -45,8 +50,7 @@ class TokenAccounting:
 
             local_ids = _attr_chain(module, "local_expert_indices", None)
             if local_ids is None:
-                n_local = int(_attr_chain(module, "num_local_experts", 0) or 0)
-                local_ids = list(range(n_local))
+                local_ids = get_local_expert_indices(module)
             local_ids = [int(x) for x in local_ids]
             n_experts = int(_attr_chain(module, "num_experts", 0) or 0)
             if n_experts <= 0:

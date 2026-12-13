@@ -16,9 +16,10 @@ from .parallel_state import (
     get_ep_replica_groups,
     get_parallel_state,
 )
-from .pec import PartialExpertsCheckpointer
+from .pec import PartialExpertsCheckpointer, canonical_union_selection
 from .sharding import build_sharding_plan, plan_is_adaptive_needed
 from .snapshot import SnapshotEngine, default_shm_root
+from .zero3 import zero3_enabled
 
 _MOC_RUNTIME_ATTRS = (
     'moc_index', 'moc_plan', 'moc_pstate', 'moc_pec', 'moc_ep_groups',
@@ -100,21 +101,31 @@ def ensure_moc_runtime(args, model, optimizer=None) -> bool:
         ep_size=args.moc_pstate.ep_size,
     )
     args.moc_pec = pec
+    checkpoint_idx = int(getattr(args, 'moc_generation', 0))
+    update_counts = _update_counts(args)
     selection = pec.select_for_all_layers(
-        checkpoint_idx=getattr(args, 'moc_generation', 0),
+        checkpoint_idx=checkpoint_idx,
         rank=args.moc_pstate.ep_rank,
-        update_counts=_update_counts(args),
+        update_counts=update_counts,
     )
+    canonical = canonical_union_selection(
+        pec, checkpoint_idx=checkpoint_idx,
+        update_counts=update_counts)
     args.moc_current_selection = selection
+    args.moc_canonical_selection = canonical
     strategy = _resolve_strategy(
         args, k_snapshot, len(args.moc_index.moe_layer_indices),
         args.moc_pstate.dp_size, args.moc_pstate.ep_size,
     )
     args.moc_resolved_strategy = strategy
-    if strategy != 'none' and getattr(args, 'moc_ep_groups', None) is None:
+    if (strategy != 'none'
+            and getattr(args, 'moc_ep_groups', None) is None
+            and not zero3_enabled(model, args)):
+        # ZeRO-3 recovery copies rank-local ds_tensor shards directly; the EP
+        # replica groups are only needed by the ZeRO-2 full-tensor path.
         args.moc_ep_groups = get_ep_replica_groups(args.moc_pstate)
     args.moc_plan = build_sharding_plan(
-        args.moc_index, args.moc_pstate, selection, strategy=strategy,
+        args.moc_index, args.moc_pstate, canonical, strategy=strategy,
     )
     return True
 
@@ -126,6 +137,12 @@ def initialize_moc(args, model, optimizer) -> None:
 
     pec = args.moc_pec
     selection = args.moc_current_selection
+    canonical = getattr(args, 'moc_canonical_selection', None)
+    if not canonical:
+        canonical = canonical_union_selection(
+            pec, checkpoint_idx=int(getattr(args, 'moc_generation', 0)),
+            update_counts=_update_counts(args))
+        args.moc_canonical_selection = canonical
     strategy = getattr(args, 'moc_resolved_strategy', None)
     if strategy is None:
         strategy = _resolve_strategy(
@@ -136,11 +153,11 @@ def initialize_moc(args, model, optimizer) -> None:
     layer_sizes = _load_layer_sizes(args)
     args.moc_layer_sizes_data = layer_sizes
     args.moc_plan = build_sharding_plan(
-        args.moc_index, args.moc_pstate, selection,
+        args.moc_index, args.moc_pstate, canonical,
         strategy=strategy, layer_sizes=layer_sizes,
     )
     metadata = pec.make_metadata(
-        selection, plt=getattr(args, 'moc_plt', 0.0), advance=False)
+        canonical, plt=getattr(args, 'moc_plt', 0.0), advance=False)
     metadata.experts_per_layer = dict(args.moc_index.experts_per_layer)
     metadata.sharding_strategy = strategy
     metadata.sharding_plan = args.moc_plan.to_metadata()
@@ -152,13 +169,18 @@ def prepare_moc_save(args, model, iteration: int) -> None:
     """Recompute the selection for this checkpoint (sequential schedule)."""
     ensure_moc_runtime(args, model)
     pec = args.moc_pec
+    checkpoint_idx = int(getattr(args, 'moc_generation', 0))
+    update_counts = _update_counts(args)
     selection = pec.select_for_all_layers(
-        checkpoint_idx=getattr(args, 'moc_generation', 0),
+        checkpoint_idx=checkpoint_idx,
         rank=args.moc_pstate.ep_rank,
-        update_counts=_update_counts(args),
+        update_counts=update_counts,
     )
+    canonical = canonical_union_selection(
+        pec, checkpoint_idx=checkpoint_idx,
+        update_counts=update_counts)
     metadata = pec.make_metadata(
-        selection, plt=getattr(args, 'moc_plt', 0.0))
+        canonical, plt=getattr(args, 'moc_plt', 0.0))
     metadata.iteration = iteration
     metadata.experts_per_layer = dict(args.moc_index.experts_per_layer)
     strategy = getattr(args, 'moc_resolved_strategy', None)
@@ -169,7 +191,7 @@ def prepare_moc_save(args, model, iteration: int) -> None:
         )
         args.moc_resolved_strategy = strategy
     args.moc_plan = build_sharding_plan(
-        args.moc_index, args.moc_pstate, selection,
+        args.moc_index, args.moc_pstate, canonical,
         strategy=strategy,
         layer_sizes=getattr(args, 'moc_layer_sizes_data', None),
     )
@@ -178,6 +200,7 @@ def prepare_moc_save(args, model, iteration: int) -> None:
     args.moc_metadata = metadata.to_dict()
     args.moc_generation = metadata.generation
     args.moc_current_selection = selection
+    args.moc_canonical_selection = canonical
 
 
 def save_moc_now(args, model, optimizer, iteration: int,
@@ -312,6 +335,7 @@ def moc_start_snapshot(args, model, optimizer, iteration: int,
         persist_selection=persist_selection,
         client_state=client_state,
         optimizer=optimizer,
+        moc_metadata=getattr(args, 'moc_metadata', None),
     )
 
     accounting = getattr(args, 'moc_token_accounting', None)

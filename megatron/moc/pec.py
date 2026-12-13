@@ -231,6 +231,26 @@ def pec_checkpoint_size(full_size: float, k_pec: int, num_experts: int,
     return full_size * ratio
 
 
+def canonical_union_selection(pec: "PartialExpertsCheckpointer",
+                             checkpoint_idx: int = 0,
+                             update_counts=None) -> Dict[int, List[int]]:
+    """Return the deterministic union of every EP rank's PEC selection.
+
+    The sequential schedule is shared by all ranks.  Expanding every EP rank's
+    local selection gives a rank-independent global map that can be persisted
+    and used for ``ee_an`` load balancing without a recovery collective.
+    """
+    union: Dict[int, set] = {}
+    for ep_rank in range(max(1, int(pec.ep_size))):
+        selected = pec.select_for_all_layers(
+            checkpoint_idx=checkpoint_idx, rank=ep_rank,
+            update_counts=update_counts, ep_rank=ep_rank)
+        for layer, ids in selected.items():
+            union.setdefault(int(layer), set()).update(
+                int(eid) for eid in ids)
+    return {layer: sorted(ids) for layer, ids in sorted(union.items())}
+
+
 class PartialExpertsCheckpointer:
     """Coordinates partial expert selection and metadata for PEC."""
 
@@ -262,24 +282,27 @@ class PartialExpertsCheckpointer:
 
     def select_experts(self, layer_idx: int = 0, checkpoint_idx: int = 0,
                        rank: int = 0, update_counts=None,
-                       num_layers: Optional[int] = None) -> List[int]:
+                       num_layers: Optional[int] = None,
+                       ep_rank: Optional[int] = None) -> List[int]:
+        effective_ep_rank = self.ep_rank if ep_rank is None else int(ep_rank)
         return select_experts(
             self.num_experts, self.k_snapshot, strategy=self.strategy,
             layer_idx=layer_idx, checkpoint_idx=checkpoint_idx, rank=rank,
             update_counts=update_counts,
-            ep_rank=self.ep_rank, ep_size=self.ep_size,
+            ep_rank=effective_ep_rank, ep_size=self.ep_size,
         )
 
     def select_for_all_layers(self, checkpoint_idx: int = 0, rank: int = 0,
                               update_counts=None,
-                              num_layers: Optional[int] = None) -> Dict[int, List[int]]:
+                              num_layers: Optional[int] = None,
+                              ep_rank: Optional[int] = None
+                              ) -> Dict[int, List[int]]:
         result = {}
         for ordinal, layer_idx in enumerate(self.moe_layer_indices):
-            result[layer_idx] = select_experts(
-                self.num_experts, self.k_snapshot, strategy=self.strategy,
+            result[layer_idx] = self.select_experts(
                 layer_idx=ordinal, checkpoint_idx=checkpoint_idx, rank=rank,
-                update_counts=update_counts,
-                ep_rank=self.ep_rank, ep_size=self.ep_size,
+                update_counts=update_counts, num_layers=num_layers,
+                ep_rank=ep_rank,
             )
         return result
 

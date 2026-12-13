@@ -16,6 +16,16 @@ import torch
 from .index import MoCIndex
 from .parallel_state import MoCParallelState, unwrap_model
 from .sharding import ShardingPlan, build_sharding_plan
+from .zero3 import (
+    load_local_shards,
+    payload_is_zero3,
+    validate_shard_metadata,
+    zero3_enabled,
+)
+
+
+class MoCCheckpointFormatError(RuntimeError):
+    """Checkpoint storage format does not match the live ZeRO stage."""
 
 
 def _expert_ids(value) -> List[int]:
@@ -221,11 +231,17 @@ def _load_tmpfs_snapshot(shm_root: Optional[str],
                          index=None) -> Optional[Dict[str, Any]]:
     if not shm_root or not os.path.isdir(shm_root):
         return None
-    prefix = "snapshot_dp{:04d}_".format(pstate.dp_rank)
+    prefixes = ["snapshot_dp{:04d}_tp{:04d}_pp{:04d}_".format(
+        pstate.dp_rank, pstate.tp_rank, pstate.pp_rank)]
+    if pstate.tp_rank == 0 and pstate.pp_rank == 0:
+        # Legacy tmpfs snapshots have no TP/PP fields and are unambiguous only
+        # for rank (0, 0).
+        prefixes.append("snapshot_dp{:04d}_".format(pstate.dp_rank))
     candidates = [
         os.path.join(shm_root, name)
         for name in os.listdir(shm_root)
-        if name.startswith(prefix) and name.endswith(".pt")
+        if name.endswith(".pt")
+        and any(name.startswith(prefix) for prefix in prefixes)
     ]
     if not candidates:
         return None
@@ -243,8 +259,16 @@ def _load_tmpfs_snapshot(shm_root: Optional[str],
             continue
         if not isinstance(data, dict):
             continue
-        selection = data.get("selection") or {}
-        metadata = _metadata_from_selection(selection, index)
+        if data.get("dp_rank", pstate.dp_rank) != pstate.dp_rank:
+            continue
+        if data.get("tp_rank", pstate.tp_rank) != pstate.tp_rank:
+            continue
+        if data.get("pp_rank", pstate.pp_rank) != pstate.pp_rank:
+            continue
+        metadata = data.get("moc_metadata")
+        if not isinstance(metadata, dict) or not metadata:
+            selection = data.get("selection") or {}
+            metadata = _metadata_from_selection(selection, index)
         return {
             "model": data.get("tensors", {}),
             "optimizer": data.get("optimizer", {}),
@@ -252,6 +276,8 @@ def _load_tmpfs_snapshot(shm_root: Optional[str],
             "moc_metadata": metadata,
             "snapshot_path": path,
             "_loaded_path": path,
+            "zero3": bool(data.get("zero3", False)),
+            "zero3_shards": data.get("zero3_shards", {}) or {},
         }
     return None
 
@@ -261,47 +287,63 @@ def _load_storage_payload(iteration: int,
                           storage_dir: Optional[str]) -> Optional[Dict[str, Any]]:
     if not storage_dir:
         return None
+
+    def _load(path: str) -> Optional[Dict[str, Any]]:
+        try:
+            data = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            data.setdefault("_loaded_path", path)
+            return data
+        return None
+
     if os.path.isdir(storage_dir):
-        names = [
-            "persist_dp{:04d}_iter{:07d}.pt".format(
-                pstate.dp_rank, iteration),
+        shard_names = [
+            "shard_dp{:04d}_tp{:04d}_pp{:04d}_iter{:07d}.pt".format(
+                pstate.dp_rank, pstate.tp_rank, pstate.pp_rank, iteration),
+            "shard_dp{:04d}_tp{:04d}_pp{:04d}.pt".format(
+                pstate.dp_rank, pstate.tp_rank, pstate.pp_rank),
             "shard_dp{:04d}_tp{:02d}_pp{:02d}.pt".format(
                 pstate.dp_rank, pstate.tp_rank, pstate.pp_rank),
         ]
-        for name in names:
+        persist_names = [
+            "persist_dp{:04d}_tp{:04d}_pp{:04d}_iter{:07d}.pt".format(
+                pstate.dp_rank, pstate.tp_rank, pstate.pp_rank, iteration),
+        ]
+        if pstate.tp_rank == 0 and pstate.pp_rank == 0:
+            persist_names.append("persist_dp{:04d}_iter{:07d}.pt".format(
+                pstate.dp_rank, iteration))
+        # The complete shard is the primary format.  Persist is only a
+        # fallback when this rank's shard is absent or unreadable.
+        for name in shard_names + persist_names:
             path = os.path.join(storage_dir, name)
             if not os.path.exists(path):
                 continue
-            try:
-                data = torch.load(
-                    path, map_location="cpu", weights_only=False)
-            except Exception:
-                continue
-            if isinstance(data, dict):
-                data.setdefault("_loaded_path", path)
-                return data
-        # Any persist file for this DP rank in the iteration directory.
-        prefix = "persist_dp{:04d}_".format(pstate.dp_rank)
-        for name in sorted(os.listdir(storage_dir)):
-            if not name.startswith(prefix) or not name.endswith(".pt"):
-                continue
-            path = os.path.join(storage_dir, name)
-            try:
-                data = torch.load(
-                    path, map_location="cpu", weights_only=False)
-            except Exception:
-                continue
-            if isinstance(data, dict):
-                data.setdefault("_loaded_path", path)
+            data = _load(path)
+            if data is not None:
                 return data
 
-    # A restarted rank may have lost its current shard. Fall back to the
-    # newest older persist/shard for this rank; missing keys are filled from
-    # the version index afterwards.
+        # Any persist file for this exact rank in the iteration directory.
+        prefixes = ["persist_dp{:04d}_tp{:04d}_pp{:04d}_".format(
+            pstate.dp_rank, pstate.tp_rank, pstate.pp_rank)]
+        if pstate.tp_rank == 0 and pstate.pp_rank == 0:
+            prefixes.append("persist_dp{:04d}_".format(pstate.dp_rank))
+        for name in sorted(os.listdir(storage_dir)):
+            if not name.endswith(".pt"):
+                continue
+            if not any(name.startswith(prefix) for prefix in prefixes):
+                continue
+            data = _load(os.path.join(storage_dir, name))
+            if data is not None:
+                return data
+
+    # A restarted rank may have lost its current shard.  Walk older
+    # iterations, preferring a complete shard over a persist subset within the
+    # same iteration.
     root = _infer_storage_root(storage_dir)
     if root and os.path.isdir(root):
-        best_iteration = -1
-        best_path = None
+        candidates = []
         for name in os.listdir(root):
             if not name.startswith("iter_"):
                 continue
@@ -314,25 +356,29 @@ def _load_storage_payload(iteration: int,
             moc = os.path.join(root, name, "moc")
             if not os.path.isdir(moc):
                 continue
-            candidates = [
-                "persist_dp{:04d}_iter{:07d}.pt".format(
-                    pstate.dp_rank, iter_id),
+            shard_names = [
+                "shard_dp{:04d}_tp{:04d}_pp{:04d}_iter{:07d}.pt".format(
+                    pstate.dp_rank, pstate.tp_rank, pstate.pp_rank, iter_id),
+                "shard_dp{:04d}_tp{:04d}_pp{:04d}.pt".format(
+                    pstate.dp_rank, pstate.tp_rank, pstate.pp_rank),
                 "shard_dp{:04d}_tp{:02d}_pp{:02d}.pt".format(
                     pstate.dp_rank, pstate.tp_rank, pstate.pp_rank),
             ]
-            for candidate in candidates:
+            persist_names = [
+                "persist_dp{:04d}_tp{:04d}_pp{:04d}_iter{:07d}.pt".format(
+                    pstate.dp_rank, pstate.tp_rank, pstate.pp_rank, iter_id),
+            ]
+            if pstate.tp_rank == 0 and pstate.pp_rank == 0:
+                persist_names.append("persist_dp{:04d}_iter{:07d}.pt".format(
+                    pstate.dp_rank, iter_id))
+            for priority, candidate in enumerate(shard_names + persist_names):
                 path = os.path.join(moc, candidate)
-                if os.path.exists(path) and iter_id > best_iteration:
-                    best_iteration = iter_id
-                    best_path = path
-        if best_path is not None:
-            try:
-                data = torch.load(
-                    best_path, map_location="cpu", weights_only=False)
-            except Exception:
-                data = None
-            if isinstance(data, dict):
-                data.setdefault("_loaded_path", best_path)
+                if os.path.exists(path):
+                    candidates.append((-iter_id, priority, path))
+        candidates.sort()
+        for _negative_iteration, _priority, path in candidates:
+            data = _load(path)
+            if data is not None:
                 return data
     return None
 
@@ -343,28 +389,92 @@ def _fill_from_older_versions(payload: Dict[str, Any],
                               storage_root: Optional[str],
                               pstate: MoCParallelState,
                               current_iteration: int,
-                              plan: Optional[ShardingPlan] = None) -> int:
+                              plan: Optional[ShardingPlan] = None,
+                              zero3: bool = False,
+                              model=None) -> int:
     """Fill missing local keys from this rank's newest older persist/shard."""
     if index is None or not storage_root:
         return 0
-    entries = MoCIndex(storage_root).all_entries()
+    entries = MoCIndex(storage_root).all_entries(
+        dp_rank=pstate.dp_rank, tp_rank=pstate.tp_rank,
+        pp_rank=pstate.pp_rank)
     if not entries:
         return 0
-    model = payload.setdefault("model", {})
+    from .parallel_state import unwrap_model
+    params = (dict(unwrap_model(model).named_parameters())
+              if model is not None else {})
+    model_state = payload.get("model") or {}
+    payload["model"] = model_state
     cache: Dict[str, Any] = {}
+    zero3_shards = payload.get("zero3_shards") or {}
+    payload["zero3_shards"] = zero3_shards
+    sources = payload.get("zero3_shard_sources") or {}
+    payload["zero3_shard_sources"] = sources
+    incompatible = payload.get("zero3_incompatible_shards") or []
+    payload["zero3_incompatible_shards"] = incompatible
     copied = 0
 
+    def _old_metadata(old: Dict[str, Any], key: str) -> Optional[Dict[str, Any]]:
+        shards = old.get("zero3_shards") or {}
+        metadata = shards.get(key)
+        if isinstance(metadata, dict) and metadata:
+            return metadata
+        moc_metadata = old.get("moc_metadata")
+        if isinstance(moc_metadata, dict):
+            shards = moc_metadata.get("zero3_shards") or {}
+            metadata = shards.get(key)
+            if isinstance(metadata, dict) and metadata:
+                return metadata
+        return None
+
+    def _validate_old_shard(key: str, tensor: Any,
+                            metadata: Dict[str, Any]) -> None:
+        if not torch.is_tensor(tensor):
+            raise ValueError("older shard is not a tensor")
+        saved_shape = metadata.get("shard_shape")
+        if saved_shape is not None:
+            saved_shape = tuple(int(x) for x in saved_shape)
+            if saved_shape != tuple(int(x) for x in tensor.shape):
+                raise ValueError(
+                    "saved shard_shape does not match stored tensor")
+        saved_numel = metadata.get("shard_numel")
+        if saved_numel is not None and int(saved_numel) != int(tensor.numel()):
+            raise ValueError(
+                "saved shard_numel does not match stored tensor")
+        param = params.get(key)
+        if param is not None:
+            validate_shard_metadata(
+                param, metadata, name=key,
+                fallback_rank=pstate.dp_rank,
+                fallback_world=pstate.dp_size)
+            return
+        spec = index.specs.get(key)
+        if spec is None:
+            raise ValueError("key is not present in the live parameter index")
+        saved_param_shape = metadata.get("param_shape")
+        if saved_param_shape is None or tuple(
+                int(x) for x in saved_param_shape) != tuple(spec.shape):
+            raise ValueError("saved param_shape does not match live index")
+        saved_rank = metadata.get("partition_rank")
+        saved_world = metadata.get("partition_world_size")
+        if saved_rank is None or saved_world is None:
+            raise ValueError("missing partition rank/world metadata")
+        if int(saved_rank) != int(pstate.dp_rank):
+            raise ValueError("partition_rank does not match this rank")
+        if int(saved_world) != int(pstate.dp_size):
+            raise ValueError("partition_world_size does not match DP size")
+
     def _try_fill(key: str) -> int:
-        if key in model:
+        if key in model_state:
             return 0
         candidates = [
             entry for entry in entries
             if entry.key == key
-            and entry.dp_rank == pstate.dp_rank
             and (current_iteration <= 0
                  or entry.iteration < current_iteration)
         ]
-        candidates.sort(key=lambda e: e.iteration, reverse=True)
+        candidates.sort(key=lambda e: (
+            -int(e.iteration), 0 if e.kind == "shard" else 1))
         for entry in candidates:
             path = entry.path
             if not path or not os.path.exists(path):
@@ -379,9 +489,34 @@ def _fill_from_older_versions(payload: Dict[str, Any],
             if not isinstance(old, dict):
                 continue
             old_model = old.get("model") or {}
-            if key in old_model:
-                model[key] = old_model[key]
-                return 1
+            if key not in old_model:
+                continue
+            if zero3:
+                if not payload_is_zero3(old):
+                    continue
+                metadata = _old_metadata(old, key)
+                if metadata is None:
+                    continue
+                try:
+                    _validate_old_shard(key, old_model[key], metadata)
+                except Exception as exc:
+                    incompatible.append({
+                        "key": key,
+                        "iteration": int(entry.iteration),
+                        "path": path,
+                        "reason": str(exc),
+                    })
+                    continue
+                model_state[key] = old_model[key]
+                zero3_shards[key] = metadata
+                sources[key] = {
+                    "iteration": int(entry.iteration),
+                    "path": path,
+                    "kind": entry.kind,
+                }
+            else:
+                model_state[key] = old_model[key]
+            return 1
         return 0
 
     for layer, expert_ids in (missing or {}).items():
@@ -391,12 +526,20 @@ def _fill_from_older_versions(payload: Dict[str, Any],
 
     # Restarted nodes may also be missing a non-expert bucket they own in the
     # canonical snapshot plan.
-    if plan is not None:
+    if zero3:
+        # Under ZeRO-3 every rank owns a partition of every non-expert
+        # parameter, so fill any missing local non-expert shard.
+        for bucket in index.non_expert_buckets():
+            for key in bucket.keys:
+                copied += _try_fill(key)
+    elif plan is not None:
         for bucket in index.non_expert_buckets():
             if plan.bucket_owner.get(bucket.name) != pstate.dp_rank:
                 continue
             for key in bucket.keys:
                 copied += _try_fill(key)
+    if zero3 and isinstance(payload.get("moc_metadata"), dict):
+        payload["moc_metadata"]["zero3_shards"] = zero3_shards
     return copied
 
 
@@ -405,6 +548,9 @@ def broadcast_non_expert(model, index, plan: Optional[ShardingPlan],
                          local_payload: Dict[str, Any],
                          dp_group=None) -> None:
     """Reconstruct full non-expert parameters from their bucket owners."""
+    if payload_is_zero3(local_payload):
+        # ZeRO-3 payloads hold local partitions; there is nothing to gather.
+        return
     params = dict(unwrap_model(model).named_parameters())
     local_model = (local_payload or {}).get("model", {})
 
@@ -466,7 +612,7 @@ def gather_expert_slices(model, index, plan: Optional[ShardingPlan],
                          local_payload: Dict[str, Any],
                          ep_groups=None) -> None:
     """Reassemble EE tensor slices across the EP replica groups."""
-    if plan is None:
+    if plan is None or payload_is_zero3(local_payload):
         return
     params = dict(unwrap_model(model).named_parameters())
     local_model = (local_payload or {}).get("model", {})
@@ -584,14 +730,46 @@ def load_two_level(model, optimizer, index, plan: Optional[ShardingPlan],
         except Exception:
             pass
 
-    missing = missing_experts_per_layer(local_metadata)
+    missing_metadata = local_metadata
+    if isinstance(local_metadata, dict) and local_metadata.get(
+            "persisted_expert_ids"):
+        # A persist payload contains only its local K_persist subset even
+        # though its metadata carries the canonical K_snapshot union.  Empty
+        # ``persisted_expert_ids`` means the field was not populated.
+        missing_metadata = dict(local_metadata)
+        missing_metadata["checkpointed_expert_ids"] = \
+            local_metadata["persisted_expert_ids"]
+    missing = missing_experts_per_layer(missing_metadata)
     root = storage_root or _infer_storage_root(storage_dir)
+    payload_zero3 = payload_is_zero3(payload)
+    model_zero3 = zero3_enabled(model)
+    if model_zero3 and not payload_zero3:
+        raise MoCCheckpointFormatError(
+            "Cannot load ZeRO-2 full-tensor checkpoint into ZeRO-3 model "
+            "without conversion")
+    if payload_zero3 and not model_zero3:
+        raise MoCCheckpointFormatError(
+            "Cannot load ZeRO-3 shard checkpoint into a non-ZeRO-3 model "
+            "without conversion")
+    zero3 = payload_zero3
+    if zero3:
+        # Keep the ZeRO-3 shard metadata attached to the payload so the
+        # caller and older-version fallback can validate partition shapes.
+        payload["zero3"] = True
+        payload["zero3_shards"] = payload.get("zero3_shards") or {}
     if index is not None and root:
         _fill_from_older_versions(
-            payload, missing, index, root, pstate, int(iteration), plan)
+            payload, missing, index, root, pstate, int(iteration), plan,
+            zero3=zero3, model=model)
 
-    broadcast_non_expert(model, index, plan, pstate, payload)
-    gather_expert_slices(model, index, plan, pstate, payload, ep_groups)
+    if zero3:
+        # Option A recovery: copy rank-local `ds_tensor` shards back into the
+        # local partition buffers. No broadcast/all-gather, so ZeRO-3 shards
+        # are never combined across different EP groups.
+        load_local_shards(model, payload, index=index, pstate=pstate)
+    else:
+        broadcast_non_expert(model, index, plan, pstate, payload)
+        gather_expert_slices(model, index, plan, pstate, payload, ep_groups)
 
     if optimizer is not None and payload.get("optimizer"):
         try:
@@ -785,8 +963,8 @@ class TokenCounter:
 def recover_missing_experts_deepspeed(model, load_dir, current_iteration):
     """Best-effort recovery of missing experts in DeepSpeed path (G10).
 
-    Handles ZeRO-2 (direct state_dict) and ZeRO-3 (gathered params) by
-    attempting param gathering when deepspeed is available.
+    Handles ZeRO-2 (direct state_dict) and ZeRO-3 (rank-local ds_tensor
+    shards) without gathering the full model.
     """
     try:
         m = model
@@ -801,21 +979,57 @@ def recover_missing_experts_deepspeed(model, load_dir, current_iteration):
         prev_dir = _find_previous_checkpoint(load_dir, current_iteration)
         if prev_dir is None:
             return False
+        if zero3_enabled(m):
+            # Copy only the missing experts' rank-local ds_tensor partitions
+            # from the previous checkpoint; never gather the full model.
+            try:
+                from megatron.global_vars import get_args
+                from .integration import ensure_moc_runtime
+                args = get_args()
+                ensure_moc_runtime(args, m)
+                index = getattr(args, "moc_index", None)
+                pstate = getattr(args, "moc_pstate", None)
+                metadata = getattr(args, "moc_loaded_metadata", None)
+                missing = missing_experts_per_layer(metadata)
+                if not missing or index is None or pstate is None:
+                    return False
+                try:
+                    prev_iteration = int(
+                        os.path.basename(prev_dir).split("_")[-1])
+                except (TypeError, ValueError):
+                    prev_iteration = int(current_iteration or 1)
+                storage_dir = os.path.join(prev_dir, "moc")
+                payload = _load_storage_payload(
+                    prev_iteration, pstate, storage_dir)
+                if not payload or not payload_is_zero3(payload):
+                    return False
+                fill_before = int(current_iteration or prev_iteration + 1)
+                _fill_from_older_versions(
+                    payload, missing, index, load_dir, pstate, fill_before,
+                    plan=None, zero3=True, model=m)
+                wanted = set()
+                for layer, expert_ids in missing.items():
+                    for expert_id in expert_ids:
+                        wanted.update(index.expert_keys(layer, expert_id))
+                payload["model"] = {
+                    key: tensor for key, tensor in
+                    (payload.get("model") or {}).items()
+                    if key in wanted
+                }
+                payload["zero3_shards"] = {
+                    key: info for key, info in
+                    (payload.get("zero3_shards") or {}).items()
+                    if key in wanted
+                }
+                if not payload["model"]:
+                    return False
+                return load_local_shards(
+                    m, payload, index=index, pstate=pstate) > 0
+            except Exception:
+                return False
         prev_state, _ = _load_base_checkpoint(prev_dir, rank0=False)
         if not isinstance(prev_state, dict):
             return False
-        # ZeRO-3: attempt gather if deepspeed available
-        try:
-            import deepspeed
-            gather = getattr(deepspeed.zero, "GatheredParameters", None)
-            if gather is not None and hasattr(m, "parameters"):
-                with gather(list(m.parameters())):
-                    cur_sd = m.state_dict()
-                    merge_expert_state_dicts(cur_sd, prev_state)
-                    m.load_state_dict(cur_sd, strict=False)
-                    return True
-        except Exception:
-            pass
         # ZeRO-2 / non-partitioned fallback
         cur_sd = m.state_dict()
         merge_expert_state_dicts(cur_sd, prev_state)

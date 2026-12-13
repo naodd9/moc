@@ -37,12 +37,24 @@ def model_provider(pre_process=True, post_process=True):
 
     args = get_args()
     config = core_transformer_config_from_args(args)
-    if hasattr(mpu, 'get_sequence_data_parallel_group'):
-        dpg = mpu.get_sequence_data_parallel_group()
-    elif hasattr(mpu, 'get_data_parallel_group'):
-        dpg = mpu.get_data_parallel_group()
-    else:
-        dpg = None
+    # Non-expert parameters are partitioned across the normal data-parallel
+    # group.  MoE experts are constructed separately under the EDP group (see
+    # megatron/model/transformer.py), so ZeRO-3 never mixes experts from
+    # different expert-parallel ranks.
+    dpg = mpu.get_data_parallel_group()
+    if (int(getattr(args, "zero_stage", 0) or 0) == 3
+            and getattr(args, "num_experts_switch", None) is None):
+        num_experts = args.num_experts
+        if isinstance(num_experts, (list, tuple)):
+            num_experts = max(num_experts) if num_experts else 1
+        if int(num_experts or 1) > 1 and int(args.moe_expert_parallel_size) > 1:
+            # DeepSpeed normally creates EP/EDP groups inside the engine,
+            # after model construction.  ZeRO-3 needs the EDP group while the
+            # expert modules are being partitioned.
+            mpu.initialize_expert_data_parallel_group(
+                args.moe_expert_parallel_size,
+                enable_expert_tensor_parallelism=bool(
+                    args.enable_expert_tensor_parallelism))
     with deepspeed.zero.Init(data_parallel_group=dpg,
                              remote_device=None if args.remote_device == 'none' else args.remote_device,
                              config_dict_or_path=args.deepspeed_config_dict,

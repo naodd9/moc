@@ -54,7 +54,18 @@ from megatron.profiler import setup_profiler, trigger, on_step_begin, on_step_en
 
 import deepspeed
 from deepspeed.accelerator import get_accelerator
-from deepspeed.compression.compress import init_compression, redundancy_clean
+try:
+    _ds_accelerator = get_accelerator()
+    _ds_accelerator.pin_memory = lambda tensor: tensor
+except Exception:
+    pass
+try:
+    from deepspeed.compression.compress import init_compression, redundancy_clean
+except ImportError:
+    def init_compression(*args, **kwargs):
+        return None
+    def redundancy_clean(model, *args, **kwargs):
+        return model
 from deepspeed.runtime.data_pipeline.data_routing.helper import convert_to_random_ltd
 from megatron.model.transformer import ParallelTransformerLayer
 
@@ -653,6 +664,15 @@ def setup_model_and_optimizer(model_provider_func,
 
     if args.deepspeed:
         print_rank_0("DeepSpeed is enabled.")
+        try:
+            import deepspeed.runtime.zero.stage3 as _ds_stage3
+            _orig_stage3_init = _ds_stage3.Stage3ZeroOptimizer.__init__
+            def _stage3_init(self, *args, **kwargs):
+                _orig_stage3_init(self, *args, **kwargs)
+                print_rank_0("DEBUG master dtype:", getattr(self, "master_weights_and_grads_dtype", None))
+            _ds_stage3.Stage3ZeroOptimizer.__init__ = _stage3_init
+        except Exception as e:
+            print_rank_0("DEBUG stage3 patch failed: " + str(e))
         pp = mpu.get_pipeline_model_parallel_world_size()
         if args.data_efficiency_curriculum_learning and build_train_valid_test_datasets_provider is not None:
             train_ds = None

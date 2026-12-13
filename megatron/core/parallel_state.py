@@ -2,6 +2,8 @@
 
 """Model and data parallel groups."""
 
+import sys
+
 import torch
 from typing import Optional
 
@@ -375,6 +377,72 @@ def get_data_parallel_group():
     """Get the data parallel group the caller rank belongs to."""
     assert _DATA_PARALLEL_GROUP is not None, 'data parallel group is not initialized'
     return _DATA_PARALLEL_GROUP
+
+
+def initialize_expert_data_parallel_group(
+        ep_size: int,
+        enable_expert_tensor_parallelism: bool = False,
+        use_data_before_expert_parallel: bool = False):
+    """Create DeepSpeed EP/EDP groups before ZeRO-3 model construction.
+
+    DeepSpeed normally creates these groups inside ``DeepSpeedEngine`` after
+    the model is built.  ZeRO-3 needs the Expert-Data-Parallel group during
+    construction so expert parameters are partitioned only across ranks that
+    hold replicas of the same expert.
+    """
+    ep_size = int(ep_size or 1)
+    if ep_size <= 1:
+        return get_data_parallel_group()
+
+    from deepspeed.utils import groups as ds_groups
+    from deepspeed import comm as ds_comm
+
+    # DeepSpeed's group builders use deepspeed.comm, which is not necessarily
+    # initialized before zero.Init() creates it.  Adopt the existing torch
+    # process group before creating EP/EDP groups.
+    if not ds_comm.is_initialized():
+        ds_comm.init_distributed()
+
+    # DeepSpeed's group builders consult this module for DP/PP sizes.
+    ds_groups.mpu = sys.modules[__name__]
+    group_name = "ep_size_{}".format(ep_size)
+    if group_name not in ds_groups._get_expert_data_parallel_group_dict():
+        if enable_expert_tensor_parallelism:
+            ds_groups._create_expert_data_and_model_parallel(
+                ep_size, mpu=ds_groups.mpu,
+                use_data_before_expert_parallel_=use_data_before_expert_parallel)
+        else:
+            ds_groups._create_expert_and_data_parallel(
+                ep_size,
+                use_data_before_expert_parallel_=use_data_before_expert_parallel)
+    return ds_groups._get_expert_data_parallel_group(group_name)
+
+
+def get_expert_data_parallel_group(
+        ep_size: Optional[int] = None,
+        enable_expert_tensor_parallelism: bool = False,
+        use_data_before_expert_parallel: bool = False):
+    """Get the Expert-Data-Parallel (EDP) group for this rank.
+
+    ``ep_size <= 1`` means experts are not sharded across expert-parallel
+    ranks, so the normal data-parallel group is the correct partition group.
+    """
+    if ep_size is None:
+        from megatron import get_args
+        ep_size = int(getattr(get_args(), "moe_expert_parallel_size", 1) or 1)
+    ep_size = int(ep_size)
+    if ep_size <= 1:
+        return get_data_parallel_group()
+
+    from deepspeed.utils import groups as ds_groups
+
+    group_name = "ep_size_{}".format(ep_size)
+    if group_name not in ds_groups._get_expert_data_parallel_group_dict():
+        return initialize_expert_data_parallel_group(
+            ep_size,
+            enable_expert_tensor_parallelism=enable_expert_tensor_parallelism,
+            use_data_before_expert_parallel=use_data_before_expert_parallel)
+    return ds_groups._get_expert_data_parallel_group(group_name)
 
 
 def get_data_parallel_group_gloo():

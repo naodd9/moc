@@ -2,7 +2,7 @@
   "model_profile": "gpt-moe_tiny",
   "paths": {
     "models_file": "./models.json",
-    "deepspeed_config": "./ds_config_moc_zero2.json",
+    "deepspeed_config": "./ds_config_moc_zero3.json",
     "save_dir": "./checkpoints/moc_tiny_run",
     "log_dir": "/dev/shm/moc_logs"
   },

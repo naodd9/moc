@@ -115,6 +115,7 @@ class MegatronModule(torch.nn.Module):
             torch.distributed.all_reduce(position_embeddings.weight.data,
                                          group=mpu.get_position_embedding_group())
 
+    @property
     def universal_checkpoint_info(self):
         return {}
 

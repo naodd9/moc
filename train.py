@@ -228,6 +228,22 @@ def _default_tokenizer(model_path):
     return str(vocab), str(merges)
 
 
+def _config_is_legacy_zero2(path, config) -> bool:
+    """Return True for the explicitly deprecated ZeRO-2 fallback config."""
+    name = os.path.basename(str(path or "")).lower()
+    marker = str(config.get("_moc_status", "")).lower()
+    return name == "ds_config_moc_zero2.json" or marker in (
+        "deprecated", "legacy", "fallback")
+
+
+def _zero2_deprecation_message(path) -> str:
+    return (
+        "WARNING: {!r} is a deprecated ZeRO-2 fallback config. "
+        "Use ds_config_moc_zero3.json for the migrated pipeline; "
+        "MoE + ZeRO-3 is the primary path.".format(str(path))
+    )
+
+
 def _prepare_ds_config(original_path, save_dir, micro_batch, grad_accum,
                        global_batch, lr, moc_enable, stage_override=None):
     original = _resolve_path(original_path)
@@ -238,6 +254,12 @@ def _prepare_ds_config(original_path, save_dir, micro_batch, grad_accum,
                 original_path))
     with open(original, "r", encoding="utf-8") as handle:
         config = json.load(handle)
+
+    legacy_zero2 = _config_is_legacy_zero2(original, config)
+    if legacy_zero2:
+        # Warn without polluting the runtime DeepSpeed config with keys the
+        # engine does not understand.
+        print(_zero2_deprecation_message(original), file=sys.stderr)
 
     config["train_micro_batch_size_per_gpu"] = int(micro_batch)
     config["gradient_accumulation_steps"] = int(grad_accum)
@@ -253,10 +275,20 @@ def _prepare_ds_config(original_path, save_dir, micro_batch, grad_accum,
     if stage_override is not None:
         stage = int(stage_override)
         config.setdefault("zero_optimization", {})["stage"] = stage
-    if moc_enable and stage >= 3:
+    if moc_enable and stage < 2:
         raise SystemExit(
-            "MoC sharded/async checkpointing targets ZeRO-2. "
-            "Set zero_optimization.stage to 2 in the DeepSpeed config.")
+            "MoC sharded/async checkpointing requires ZeRO-2 or ZeRO-3. "
+            "Set zero_optimization.stage to 2 or 3 in the DeepSpeed config.")
+    if stage >= 3:
+        # ZeRO-3 parameter partitioning: MoC snapshots the rank-local
+        # ds_tensor shards, so the engine must not gather 16-bit weights on
+        # save (that would OOM rank 0). Provide sane stage-3 defaults.
+        zero = config.setdefault("zero_optimization", {})
+        zero.setdefault("stage3_prefetch_bucket_size", 5e7)
+        zero.setdefault("stage3_param_persistence_threshold", 1e5)
+        zero["stage3_gather_16bit_weights_on_model_save"] = False
+        zero.setdefault("overlap_comm", True)
+        zero.setdefault("contiguous_gradients", True)
 
     runtime = save_dir / "ds_config_runtime.json"
     runtime.parent.mkdir(parents=True, exist_ok=True)
@@ -305,11 +337,17 @@ def _build_native_args(args, unknown, ds_config, ds_stage, data_prefix,
 
     _add(native, unknown, "--pipeline-model-parallel-size", args.pp_size)
     _add(native, unknown, "--tensor-model-parallel-size", args.tp_size)
+    if ds_stage >= 3:
+        # DeepSpeed ZeRO-3 is incompatible with the pipeline engine. Force the
+        # non-pipeline GPTModel path (MoE + EP already requires it).
+        _add_flag(native, unknown, "--no-pipeline-parallel")
     if max(num_experts) > 1:
         _add(native, unknown, "--moe-expert-parallel-size", args.ep_size)
         _add_flag(native, unknown, "--create-moe-param-group")
-        if args.ep_size > 1:
-            _add_flag(native, unknown, "--no-pipeline-parallel")
+        # DeepSpeed's MoE path (including ep_size == 1 and the ZeRO-2
+        # fallback) must use GPTModel, not GPTModelPipe.  The pipeline engine
+        # does not support DeepSpeed MoE/ZeRO combinations consistently.
+        _add_flag(native, unknown, "--no-pipeline-parallel")
         _add(native, unknown, "--topk", args.moe_top_k or 1)
         _add(native, unknown, "--expert-interval", args.moe_every_n or 2)
         _add(native, unknown, "--moe-loss-coeff",
@@ -469,7 +507,7 @@ def main():
 
     original_ds_config = args.deepspeed_config or os.environ.get(
         "DEEPSPEED_CONFIG") or str(
-            REPO_ROOT / "ds_config_moc_zero2.json")
+            REPO_ROOT / "ds_config_moc_zero3.json")
     original_path = _resolve_path(original_ds_config)
     if original_path is None or not original_path.is_file():
         raise SystemExit(
@@ -501,6 +539,39 @@ def main():
         original_ds_config, save_dir, micro_batch, grad_accum,
         global_batch, args.lr, moc_enable,
         stage_override=args.zero_stage)
+    if ds_stage >= 3 and int(args.pp_size) > 1:
+        raise SystemExit(
+            "DeepSpeed ZeRO-3 is incompatible with pipeline parallelism; "
+            "set --pp-size 1.")
+    expert_mode = "none"
+    if max_experts > 1:
+        if ds_stage >= 3:
+            expert_mode = "EDP" if args.ep_size > 1 else "DP (ep_size=1)"
+        else:
+            expert_mode = "none (non-ZeRO3)"
+    if os.environ.get("RANK", "0") == "0":
+        print(
+            "[MoC-Runtime] Effective ZeRO Stage: {} | Expert Partitioning: "
+            "{} | world_size={} | dp_size={} | ep_size={} | tp_size={} | "
+            "pp_size={} | pipeline_engine={}".format(
+                ds_stage, expert_mode, world_size, data_parallel,
+                args.ep_size, args.tp_size, args.pp_size,
+                "disabled" if max_experts > 1 else "auto"),
+            flush=True)
+    if ds_stage >= 3 and max_experts > 1:
+        from megatron.moc.zero3 import deepspeed_moe_stage3_supported
+        if not deepspeed_moe_stage3_supported():
+            raise RuntimeError(
+                "MoE with ZeRO-3 is not available for this model layout. "
+                "Installed DeepSpeed %s lacks AutoEP "
+                "(deepspeed.module_inject.auto_ep_layer.AutoEPMoELayer) and "
+                "its engine rejects the native DeepSpeed MoE path with "
+                "'MoE not supported with Stage 3'. Install DeepSpeed >= 0.20.3 "
+                "and migrate Megatron's MoE blocks to AutoEP, or use "
+                "ds_config_moc_zero2.json / ZeRO-2. MOC_STRICT_ZERO3=%s; "
+                "MoC will not silently downgrade the requested stage."
+                % (getattr(__import__("deepspeed"), "__version__", "unknown"),
+                   os.environ.get("MOC_STRICT_ZERO3", "0")))
 
     data_prefix = None
     if _has_arg(unknown, "--data-path") is False:
@@ -612,6 +683,6 @@ if __name__ == "__main__":
 #        --seq-length 256 --batch-size 1 --gradient-accumulation-steps 1 \
 #        --steps-per-run 200 --base-freq 50 --ep-size 2 \
 #        --save-dir /shared/checkpoints/moe_small_moc \
-#        --deepspeed --deepspeed_config ./ds_config_moc_zero2.json \
+#        --deepspeed --deepspeed_config ./ds_config_moc_zero3.json \
 #        --moc-enable --moc-ksnapshot 1 --moc-kpersist 1 \
 #        --moc-sharding-strategy ee_an --moc-two-level --moc-async

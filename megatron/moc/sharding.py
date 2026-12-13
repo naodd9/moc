@@ -148,12 +148,17 @@ def _slice_numel(shape: Tuple[int, ...], dim: int, start: int, end: int) -> int:
     return max(0, numel)
 
 
-def _expert_replica_rank(pstate: MoCParallelState, expert_id: int) -> int:
-    return pstate.ep_rank if pstate.ep_size <= 1 else expert_id % pstate.ep_size
+def _expert_replica_rank(pstate: MoCParallelState, expert_id: int,
+                         num_experts: int) -> int:
+    if pstate.ep_size <= 1:
+        return pstate.ep_rank
+    num_local = max(1, int(num_experts) // int(pstate.ep_size))
+    return min(pstate.ep_size - 1, int(expert_id) // num_local)
 
 
-def _rank_for_group(pstate: MoCParallelState, group: int, expert_id: int) -> int:
-    ep_rank = _expert_replica_rank(pstate, expert_id)
+def _rank_for_group(pstate: MoCParallelState, group: int, expert_id: int,
+                    num_experts: int) -> int:
+    ep_rank = _expert_replica_rank(pstate, expert_id, num_experts)
     return group * pstate.ep_size + ep_rank
 
 
@@ -165,6 +170,54 @@ def _chunk_bounds(size: int, parts: int, index: int) -> Tuple[int, int]:
     start = index * base + min(index, rem)
     length = base + (1 if index < rem else 0)
     return start, start + length
+
+
+def _global_expert_load(index: ModelParamIndex,
+                        pstate: MoCParallelState,
+                        selected_by_layer: Dict[int, Iterable[int]]
+                        ) -> Dict[int, int]:
+    """Compute rank loads from the canonical global PEC selection.
+
+    The live index only contains this EP rank's local expert parameters.  Use
+    a representative expert shape per layer so the load can still be computed
+    identically on every rank from the canonical union selection.
+    """
+    loads = {rank: 0 for rank in range(pstate.dp_size)}
+    ep_size = max(1, int(pstate.ep_size))
+    ep_groups = max(1, int(pstate.ep_groups))
+    expert_counts = getattr(index, "experts_per_layer", {}) or {}
+    for layer, ids in (selected_by_layer or {}).items():
+        layer = int(layer)
+        specs = [
+            spec for spec in index.specs.values()
+            if spec.is_expert and spec.layer_idx == layer
+        ]
+        if not specs:
+            continue
+        shape = tuple(int(x) for x in specs[0].shape)
+        numel = int(specs[0].numel)
+        num_experts = expert_counts.get(layer)
+        if num_experts is None:
+            num_experts = expert_counts.get(str(layer), 0)
+        num_experts = int(num_experts or 0)
+        num_local = max(1, num_experts // ep_size) if num_experts else 1
+        for eid in ids:
+            eid = int(eid)
+            ep_rank = (min(ep_size - 1, eid // num_local)
+                       if ep_size > 1 else pstate.ep_rank)
+            split_size = shape[0] if shape else numel
+            for group in range(ep_groups):
+                start, end = _chunk_bounds(split_size, ep_groups, group)
+                if end <= start:
+                    continue
+                if shape:
+                    chunk = _slice_numel(shape, 0, start, end)
+                else:
+                    chunk = end - start
+                rank = group * ep_size + ep_rank
+                if 0 <= rank < pstate.dp_size:
+                    loads[rank] += chunk
+    return loads
 
 
 # ---------------------------------------------------------------- plan builder
@@ -193,6 +246,8 @@ def build_sharding_plan(index: ModelParamIndex,
 
     keep = {(int(layer), int(eid))
             for layer, ids in selected_by_layer.items() for eid in ids}
+    expert_counts = getattr(index, "experts_per_layer", {}) or {}
+    num_experts = max([int(v) for v in expert_counts.values()] or [1])
 
     # -------------------------------------------------------------- EE part
     if "ee" in strategy:
@@ -208,14 +263,22 @@ def build_sharding_plan(index: ModelParamIndex,
                 start, end = _chunk_bounds(size, ep_groups, group)
                 if end <= start:
                     continue
-                rank = _rank_for_group(pstate, group, expert_id)
+                layer_num_experts = expert_counts.get(layer_idx)
+                if layer_num_experts is None:
+                    layer_num_experts = expert_counts.get(
+                        str(layer_idx), num_experts)
+                layer_num_experts = int(layer_num_experts)
+                rank = _rank_for_group(
+                    pstate, group, expert_id, layer_num_experts)
                 shard = TensorShard(
                     dim=dim, start=start, end=end,
                     numel=_slice_numel(shape, dim, start, end),
                     is_expert=True, replica_group=group,
                 )
                 plan.assignments[rank][name] = shard
-                plan.expert_load[rank] += shard.numel
+
+        plan.expert_load = _global_expert_load(
+            index, pstate, selected_by_layer)
 
     # -------------------------------------------------------------- EN / AN
     if strategy in ("ee_en", "ee_an"):
@@ -227,10 +290,16 @@ def build_sharding_plan(index: ModelParamIndex,
             return float(bucket.numel)
 
         ordered = sorted(buckets, key=bucket_size, reverse=True)
-        loads = [0] * pstate.dp_size
+        # ``selected_by_layer`` must be the canonical union across all EP
+        # ranks so this starting load is identical on every rank.  Recovery
+        # then broadcasts buckets from the same deterministic owner.
         if strategy == "ee_an":
-            # AN: start from the expert slice already assigned to each rank.
-            loads = [plan.expert_load[r] for r in range(pstate.dp_size)]
+            loads = [
+                int(plan.expert_load.get(rank, 0))
+                for rank in range(pstate.dp_size)
+            ]
+        else:
+            loads = [0] * pstate.dp_size
         for bucket in ordered:
             rank = min(range(pstate.dp_size), key=lambda r: loads[r])
             plan.bucket_owner[bucket.name] = rank

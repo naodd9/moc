@@ -15,6 +15,7 @@ from .parallel_state import (
     iter_moe_modules,
     unwrap_model,
 )
+from .zero3 import param_full_numel, param_full_shape
 
 _LAYER_RE = re.compile(r"(?:layers?|layer)[._-]?(\d+)", re.IGNORECASE)
 _LOCAL_EXPERT_RE = re.compile(
@@ -103,7 +104,8 @@ class ModelParamIndex:
             spec = ParamSpec(
                 name=name, layer_idx=layer_idx, expert_id=expert_id,
                 local_expert_id=local_id, is_expert=is_expert,
-                numel=int(param.numel()), shape=tuple(param.shape),
+                numel=param_full_numel(param),
+                shape=param_full_shape(param),
             )
             self.specs[name] = spec
             if is_expert:

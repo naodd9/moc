@@ -963,6 +963,8 @@ def _add_training_args(parser):
                        help='DeepSpeed inference engine being used')
     group.add_argument('--cpu-optimizer', action='store_true',
                        help='Run optimizer on CPU')
+    group.add_argument('--fp16-optimizer-states', action='store_true',
+                       help='Store CPU Adam optimizer states in fp16')
     group.add_argument('--cpu_torch_adam', action='store_true',
                        help='Use Torch Adam as optimizer on CPU.')
     group.add_argument('--ds_fused_adam', action='store_true',

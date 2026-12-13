@@ -344,6 +344,7 @@ class GPTModel(MegatronModule):
     def load_expert_state(self, state_dict, strict=False):
         return self.load_state_dict(state_dict, strict=strict)
 
+    @property
     def universal_checkpoint_info(self):
         return UniversalCheckpointInfo(using_model_pipe=False).get()
 
@@ -560,6 +561,7 @@ class GPTModelPipe(PipelineModule,MegatronModule):
             result[key] = value
         return result
 
+    @property
     def universal_checkpoint_info(self):
         return UniversalCheckpointInfo(using_model_pipe=True).get()
 

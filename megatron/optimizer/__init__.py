@@ -21,6 +21,7 @@ else:
     from torch.optim import SGD
 
 from megatron import get_args
+from megatron.moc.zero3 import param_full_numel, param_full_shape
 
 from .distrib_optimizer import DistributedOptimizer
 from .grad_scaler import ConstantGradScaler, DynamicGradScaler
@@ -49,7 +50,7 @@ def get_param_groups(modules,
                 no_wd = no_weight_decay_cond(name, param)
             else:
                 # do not regularize biases nor Norm parameters
-                no_wd = name.endswith(".bias") or len(param.shape) == 1
+                no_wd = name.endswith(".bias") or len(param_full_shape(param)) == 1
 
             if scale_lr_cond is not None:
                 scale_lr = scale_lr_cond(name, param)
@@ -77,6 +78,67 @@ def get_param_groups(modules,
 
     return param_groups
 
+def split_moe_param_groups_for_optimizer(param_groups, max_group_size=178956971):
+    """Split MoE params into expert groups using full ZeRO-3 sizes.
+
+    DeepSpeed's stock splitter accumulates ``param.numel()``.  Under ZeRO-3 a
+    partitioned parameter reports the placeholder size (zero), so all experts
+    collapse into one group.  This variant uses ``param_full_numel`` while
+    preserving the ``allreduce`` / ``group_name`` tags set on the experts.
+    """
+    from deepspeed.moe.utils import is_moe_param
+
+    group_names = set()
+    for param_group in param_groups:
+        for param in param_group['params']:
+            if is_moe_param(param):
+                group_names.add(getattr(param, 'group_name', 'moe_expert'))
+    if not group_names:
+        return param_groups
+
+    grouped = {}
+    pg_names = []
+    for index, param_group in enumerate(param_groups):
+        pg_name = param_group.get('name') or 'group_{}'.format(index)
+        pg_names.append(pg_name)
+        grouped[pg_name] = {}
+        for group_name in group_names:
+            grouped[pg_name][group_name] = {
+                **param_group, 'name': group_name, 'moe': True, 'params': []}
+
+    for pg_name, param_group in zip(pg_names, param_groups):
+        new_params = []
+        for param in param_group['params']:
+            if is_moe_param(param):
+                group_name = getattr(param, 'group_name', 'moe_expert')
+                grouped[pg_name][group_name]['params'].append(param)
+            else:
+                new_params.append(param)
+        param_group['params'] = new_params
+
+    for subgroups in grouped.values():
+        for subgroup in subgroups.values():
+            params = subgroup['params']
+            if not params:
+                continue
+            if not max_group_size:
+                param_groups.append(subgroup)
+                continue
+            current = []
+            current_size = 0
+            for param in params:
+                size = param_full_numel(param)
+                if current and current_size + size > max_group_size:
+                    param_groups.append({**subgroup, 'params': current})
+                    current = []
+                    current_size = 0
+                current.append(param)
+                current_size += size
+            if current:
+                param_groups.append({**subgroup, 'params': current})
+    return param_groups
+
+
 def get_megatron_optimizer(model,
                            no_weight_decay_cond=None,
                            scale_lr_cond=None,
@@ -89,8 +151,7 @@ def get_megatron_optimizer(model,
                                     scale_lr_cond,
                                     lr_mult)
     if args.create_moe_param_group:
-        from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
-        param_groups = split_params_into_different_moe_groups_for_optimizer(param_groups)
+        param_groups = split_moe_param_groups_for_optimizer(param_groups)
 
     if args.cpu_optimizer:
         assert args.optimizer == 'adam', 'CPU offloading is for Adam'
@@ -103,7 +164,8 @@ def get_megatron_optimizer(model,
                                        lr=args.lr,
                                        weight_decay=args.weight_decay,
                                        betas=(args.adam_beta1, args.adam_beta2),
-                                       eps=args.adam_eps)
+                                       eps=args.adam_eps,
+                                       fp32_optimizer_states=not getattr(args, 'fp16_optimizer_states', False))
     else:
         if args.optimizer == 'adam':
             if args.ds_fused_adam:

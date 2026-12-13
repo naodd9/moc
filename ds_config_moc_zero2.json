@@ -32,5 +32,7 @@
     "loss_scale_window": 1000,
     "hysteresis": 2,
     "min_loss_scale": 1
-  }
+  },
+  "_moc_status": "deprecated",
+  "_moc_deprecation_warning": "Legacy ZeRO-2 compatibility fallback. Prefer ds_config_moc_zero3.json; the migrated pipeline and MoE + EDP partitioning target ZeRO-3."
 }

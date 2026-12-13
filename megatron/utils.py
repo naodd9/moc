@@ -29,6 +29,10 @@ from megatron.core import mpu
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from megatron.model.module import param_is_not_shared
 from megatron.model.rotary_pos_embedding import RotaryEmbedding
+from megatron.moc.zero3 import (
+    is_partitioned_param,
+    local_shard_tensor,
+)
 
 
 def update_rotary_pos_emb(seq_length):
@@ -63,39 +67,74 @@ def unwrap_model(model, module_instances=(torchDDP)):
 
 
 def calc_params_l2_norm(model):
-    """Calculate l2 norm of parameters """
+    """Calculate l2 norm of parameters handling ZeRO-3 shards."""
     args = get_args()
     if not isinstance(model, list):
         model = [model]
-    # Remove duplicate params.
-    params_data = []
+
+    params = []
     for model_ in model:
         for param in model_.parameters():
             is_not_shared = param_is_not_shared(param)
             is_not_tp_duplicate = param_is_not_tensor_parallel_duplicate(param)
             if is_not_shared and is_not_tp_duplicate:
-                if args.bf16:
-                    params_data.append(param.data.float())
-                else:
-                    params_data.append(param.data)
-    # Calculate norm
-    dummy_overflow_buf = get_accelerator().IntTensor([0])
-    
-    if get_accelerator().device_name() == 'cuda' and _AMP_AVAILABLE:
+                params.append(param)
 
+    partitioned = [
+        param for param in params if is_partitioned_param(param)
+    ]
+
+    if partitioned:
+        # Sum each rank-local shard, reduce across the parameter's
+        # partition group (DP for non-experts, EDP for experts), then across
+        # the model-parallel group.  Do not read empty ``param.data``.
+        norm_sq = torch.zeros(
+            (), dtype=torch.float32,
+            device=get_accelerator().current_device_name())
+        for param in params:
+            tensor = local_shard_tensor(param)
+            if tensor is None:
+                tensor = param.data
+            if tensor is None or tensor.numel() == 0:
+                continue
+            local_sq = tensor.detach().float().pow(2).sum()
+            group = getattr(param, "ds_process_group", None)
+            is_sharded = (
+                getattr(param, "ds_tensor", None) is not None
+                and param.ds_tensor.numel() < getattr(
+                    param, "ds_numel", param.ds_tensor.numel()))
+            if is_sharded and group is not None and \
+                    torch.distributed.is_initialized():
+                torch.distributed.all_reduce(
+                    local_sq, op=torch.distributed.ReduceOp.SUM, group=group)
+            norm_sq = norm_sq + local_sq
+        torch.distributed.all_reduce(
+            norm_sq, op=torch.distributed.ReduceOp.SUM,
+            group=mpu.get_model_parallel_group())
+        return norm_sq.item() ** 0.5
+
+    # Non-partitioned (ZeRO-2 / dense) fast path.
+    params_data = []
+    for param in params:
+        if args.bf16:
+            params_data.append(param.data.float())
+        else:
+            params_data.append(param.data)
+
+    dummy_overflow_buf = get_accelerator().IntTensor([0])
+    if get_accelerator().device_name() == 'cuda' and _AMP_AVAILABLE:
         norm, _ = multi_tensor_applier(
             amp_C.multi_tensor_l2norm,
             dummy_overflow_buf,
             [params_data],
             False # no per-parameter norm
         )
-    else :
+    else:
         if params_data:
             norm = torch.sqrt(sum(p.reshape(-1).pow(2).sum() for p in params_data))
         else:
             norm = torch.tensor(0.0, device=get_accelerator().current_device_name())
     norm_2 = norm * norm
-    # Sum across all model-parallel GPUs.
     torch.distributed.all_reduce(norm_2,
                                  op=torch.distributed.ReduceOp.SUM,
                                  group=mpu.get_model_parallel_group())

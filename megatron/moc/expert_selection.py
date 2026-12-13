@@ -6,12 +6,15 @@ from typing import Dict, Iterable, List, Optional
 def ep_local_experts(num_experts: int, ep_rank: int = 0, ep_size: int = 1) -> List[int]:
     """Global expert ids hosted by this EP rank.
 
-    DeepSpeed MoE assigns expert ``e`` to ``e % ep_size`` in the default layout.
-    The exact map is validated by ``ModelParamIndex``; this is the schedule view.
+    DeepSpeed assigns a contiguous block of global experts to each EP rank
+    (``global = ep_rank * num_local + local``); its checkpoint code uses the
+    same mapping in ``DeepSpeedEngine``.
     """
     if ep_size <= 1:
         return list(range(num_experts))
-    return [e for e in range(num_experts) if e % ep_size == ep_rank]
+    num_local = max(0, int(num_experts) // int(ep_size))
+    start = int(ep_rank) * num_local
+    return list(range(start, min(num_experts, start + num_local)))
 
 
 def sequential_select(num_experts: int,

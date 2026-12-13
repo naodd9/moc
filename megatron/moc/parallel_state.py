@@ -122,12 +122,62 @@ def get_num_experts(module: Any) -> int:
     return int(size) if size is not None else 1
 
 
+def local_to_global_expert_indices(num_experts: int, ep_rank: int = 0,
+                                   ep_size: int = 1) -> List[int]:
+    """Map consecutive local expert slots to global ids.
+
+    DeepSpeed's ``MOELayer`` reshapes the all-to-all output as
+    ``(ep_size, num_local_experts, ...)`` and ``DeepSpeedEngine`` uses
+    ``global_expert_id = ep_rank * num_local_experts + local_expert_id`` for
+    saving/loading.  The MoC index and PEC schedule must use the same
+    contiguous mapping.
+    """
+    num_experts = int(num_experts)
+    ep_size = max(1, int(ep_size))
+    if ep_size == 1 or num_experts <= 0:
+        return list(range(max(0, num_experts)))
+    num_local = num_experts // ep_size
+    start = max(0, int(ep_rank)) * num_local
+    return list(range(start, min(num_experts, start + num_local)))
+
+
 def get_local_expert_indices(module: Any) -> List[int]:
-    """Map local expert slots to global expert ids."""
+    """Map local expert slots to global expert ids.
+
+    DeepSpeed's ``MoE`` wrapper exposes ``num_local_experts``/``ep_size`` but
+    no ``local_expert_indices``.  We derive the EP rank from the DeepSpeed
+    expert-parallel process group (never the global rank) and use the
+    contiguous layout used by DeepSpeed's dispatch and checkpoint engine.
+    """
     local_ids = _attr_chain(module, "local_expert_indices", None)
     if local_ids is not None:
         return [int(x) for x in local_ids]
-    return list(range(get_num_experts(module)))
+
+    num_experts = get_num_experts(module)
+    ep_size = int(_attr_chain(module, "ep_size", 1) or 1)
+    if ep_size <= 1 or num_experts <= 0:
+        return list(range(num_experts))
+
+    ep_rank = None
+    ds_moe = getattr(module, "deepspeed_moe", None)
+    group = getattr(ds_moe, "ep_group", None)
+    if group is not None:
+        try:
+            if dist.is_initialized():
+                ep_rank = int(dist.get_rank(group=group))
+        except Exception:
+            ep_rank = None
+    if ep_rank is None:
+        ep_rank = _attr_chain(module, "ep_rank", None)
+    if ep_rank is None:
+        try:
+            from megatron.core import mpu
+            ep_rank = int(mpu.get_data_parallel_rank()) % ep_size
+        except Exception:
+            ep_rank = 0
+
+    return local_to_global_expert_indices(
+        num_experts, ep_rank=ep_rank, ep_size=ep_size)
 
 
 def get_parallel_state(model: Any = None, args: Any = None) -> MoCParallelState:
@@ -148,7 +198,15 @@ def get_parallel_state(model: Any = None, args: Any = None) -> MoCParallelState:
     if model is not None:
         for module in iter_moe_modules(model):
             ep_size = int(_attr_chain(module, "ep_size", 1) or 1)
-            ep_rank = int(_attr_chain(module, "ep_rank", 0) or 0)
+            ds_moe = getattr(module, "deepspeed_moe", None)
+            group = getattr(ds_moe, "ep_group", None)
+            if group is not None and dist.is_initialized():
+                try:
+                    ep_rank = int(dist.get_rank(group=group))
+                except Exception:
+                    ep_rank = int(dp_rank % max(1, ep_size))
+            else:
+                ep_rank = int(_attr_chain(module, "ep_rank", 0) or 0)
             break
 
     # Fallback: DeepSpeed assigns EP across the DP dimension.
@@ -170,7 +228,8 @@ def get_parallel_state(model: Any = None, args: Any = None) -> MoCParallelState:
 def get_ep_replica_groups(pstate: MoCParallelState) -> Optional[List[Any]]:
     """Create one process group per EP rank containing that expert's replicas.
 
-    For expert ``e`` with ``ep_rank = e % ep_size``, the replicas live on
+    Experts are assigned to EP ranks in contiguous blocks.  For a replica
+    rank ``ep_rank``, the replicas live on
     ``[g * ep_size + ep_rank for g in range(ep_groups)]``. Recovery uses these
     groups to all-gather the EE tensor slices without touching storage.
 

@@ -10,7 +10,9 @@ The index reads the per-rank JSON files written by the sharded saver
 Files may live in a single checkpoint directory or under
 ``<root>/iter_*/moc/``. ``load()`` resolves the newest iteration for every
 module key; ``all_entries()`` keeps every version so recovery can fetch an
-older expert slice.
+older expert slice.  Every lookup can be filtered by the full
+``(dp_rank, tp_rank, pp_rank)`` tensor/pipeline rank tuple; rank fields are
+read from the JSON entry and fall back to the filename.
 """
 
 import json
@@ -31,6 +33,8 @@ class IndexEntry:
     start: int = 0
     end: int = 0
     kind: str = "persist"
+    tp_rank: int = -1
+    pp_rank: int = -1
 
 
 class MoCIndex:
@@ -74,6 +78,48 @@ class MoCIndex:
             return None
         return data if isinstance(data, dict) else None
 
+    @staticmethod
+    def _ranks_from_name(name: str):
+        match = re.search(
+            r"(?:^|_)dp(\d+)(?:_tp(\d+)_pp(\d+))?", name or "")
+        if not match:
+            return None, None
+        tp_rank = int(match.group(2)) if match.group(2) is not None else -1
+        pp_rank = int(match.group(3)) if match.group(3) is not None else -1
+        return tp_rank, pp_rank
+
+    @staticmethod
+    def _ranks_match(entry_dp: int, entry_tp: int, entry_pp: int,
+                     dp_rank: Optional[int], tp_rank: Optional[int],
+                     pp_rank: Optional[int]) -> bool:
+        if dp_rank is not None and entry_dp != int(dp_rank):
+            return False
+        if tp_rank is not None:
+            expected = int(tp_rank)
+            # Legacy index entries lack TP/PP; only accept them for the
+            # unambiguous rank-0 tuple.
+            if entry_tp == -1:
+                if expected != 0:
+                    return False
+            elif entry_tp != expected:
+                return False
+        if pp_rank is not None:
+            expected = int(pp_rank)
+            if entry_pp == -1:
+                if expected != 0:
+                    return False
+            elif entry_pp != expected:
+                return False
+        return True
+
+    @staticmethod
+    def _entry_matches(entry: "IndexEntry", dp_rank: Optional[int],
+                       tp_rank: Optional[int],
+                       pp_rank: Optional[int]) -> bool:
+        return MoCIndex._ranks_match(
+            entry.dp_rank, entry.tp_rank, entry.pp_rank,
+            dp_rank, tp_rank, pp_rank)
+
     # --------------------------------------------------------------- entries
     def _iter_entries(self) -> Iterator[IndexEntry]:
         for index_path in self._iter_index_files():
@@ -96,6 +142,18 @@ class MoCIndex:
                 file_path = os.path.join(base, file_name)
             else:
                 file_path = file_name
+            tp_rank, pp_rank = self._ranks_from_name(
+                os.path.basename(file_name or index_path))
+            for field, fallback in (("tp_rank", tp_rank),
+                                    ("pp_rank", pp_rank)):
+                try:
+                    value = int(data.get(field, fallback))
+                except (TypeError, ValueError):
+                    value = fallback if fallback is not None else -1
+                if field == "tp_rank":
+                    tp_rank = value
+                else:
+                    pp_rank = value
             kind = "persist" if "persist" in os.path.basename(index_path) else "shard"
 
             keys = data.get("keys", [])
@@ -117,41 +175,76 @@ class MoCIndex:
                 yield IndexEntry(
                     key=key, iteration=iteration, file=file_name,
                     path=file_path, dp_rank=dp_rank,
+                    tp_rank=tp_rank, pp_rank=pp_rank,
                     dim=dim, start=start, end=end, kind=kind)
 
-    def all_entries(self) -> List[IndexEntry]:
-        return list(self._iter_entries())
+    def all_entries(self, dp_rank: Optional[int] = None,
+                    tp_rank: Optional[int] = None,
+                    pp_rank: Optional[int] = None) -> List[IndexEntry]:
+        return [
+            entry for entry in self._iter_entries()
+            if self._entry_matches(entry, dp_rank, tp_rank, pp_rank)
+        ]
 
-    def entries_for_key(self, key: str) -> List[IndexEntry]:
-        return [entry for entry in self._iter_entries() if entry.key == key]
+    def entries_for_key(self, key: str, dp_rank: Optional[int] = None,
+                        tp_rank: Optional[int] = None,
+                        pp_rank: Optional[int] = None) -> List[IndexEntry]:
+        return [
+            entry for entry in self._iter_entries()
+            if entry.key == key
+            and self._entry_matches(entry, dp_rank, tp_rank, pp_rank)
+        ]
 
-    def load(self) -> Dict[str, IndexEntry]:
+    def load(self, dp_rank: Optional[int] = None,
+             tp_rank: Optional[int] = None,
+             pp_rank: Optional[int] = None) -> Dict[str, IndexEntry]:
         """Return the newest entry for every module key."""
         latest: Dict[str, IndexEntry] = {}
         for entry in self._iter_entries():
+            if not self._entry_matches(
+                    entry, dp_rank, tp_rank, pp_rank):
+                continue
             current = latest.get(entry.key)
             if current is None or entry.iteration >= current.iteration:
                 latest[entry.key] = entry
         return latest
 
     # -------------------------------------------------------------- selection
-    def latest_selection(self) -> Dict[int, List[int]]:
+    def latest_selection(self, dp_rank: Optional[int] = None,
+                         tp_rank: Optional[int] = None,
+                         pp_rank: Optional[int] = None
+                         ) -> Dict[int, List[int]]:
         """Merge the newest per-rank selection maps into ``{layer: [ids]}``."""
-        best: Dict[int, tuple] = {}
+        best: Dict[tuple, tuple] = {}
         for index_path in self._iter_index_files():
             data = self._read_json(index_path)
             if data is None:
                 continue
             try:
-                dp_rank = int(data.get("dp_rank", -1))
+                entry_dp = int(data.get("dp_rank", -1))
                 iteration = int(
                     data.get("iteration")
                     or self._iteration_from_path(index_path))
             except (TypeError, ValueError):
                 continue
-            if dp_rank < 0:
+            if entry_dp < 0:
                 continue
-            current = best.get(dp_rank)
+            entry_tp, entry_pp = self._ranks_from_name(
+                os.path.basename(index_path))
+            try:
+                entry_tp = int(data.get("tp_rank", entry_tp))
+            except (TypeError, ValueError):
+                entry_tp = -1
+            try:
+                entry_pp = int(data.get("pp_rank", entry_pp))
+            except (TypeError, ValueError):
+                entry_pp = -1
+            if not self._ranks_match(
+                    entry_dp, entry_tp, entry_pp,
+                    dp_rank, tp_rank, pp_rank):
+                continue
+            rank_key = (entry_dp, entry_tp, entry_pp)
+            current = best.get(rank_key)
             if current is not None and iteration < current[0]:
                 continue
             selection = data.get("selection") or {}
@@ -170,7 +263,7 @@ class MoCIndex:
                             merged[layer_id].add(int(eid))
                         except (TypeError, ValueError):
                             pass
-            best[dp_rank] = (iteration, merged)
+            best[rank_key] = (iteration, merged)
         result: Dict[int, set] = {}
         for _iteration, merged in best.values():
             for layer, ids in merged.items():

@@ -1,10 +1,16 @@
-"""PEC filtering for optimizer state (Adam / ZeRO-1 / ZeRO-2).
+"""PEC filtering for optimizer state (Adam / ZeRO-1 / ZeRO-2 / ZeRO-3).
 
-DeepSpeed ZeRO-2 partitions optimizer state across DP ranks. We keep the
+DeepSpeed partitions optimizer state across DP ranks. We keep the
 param-group structure intact and drop only the ``state[param_id]`` entries of
 unsaved experts. PyTorch's ``Optimizer.load_state_dict`` tolerates missing
 state for a parameter and re-initializes it on the next step, which is exactly
 the loss-of-updates PEC permits.
+
+ZeRO-3 optimizer state is rank-local and its ``state`` keys map to flattened
+sub-groups while ``fp32_flat_groups``/``optimizer_state_dict`` must stay
+consistent.  ``_zero3_group_filter`` therefore preserves the complete
+rank-local ZeRO-3 state dict (``dropped=0``) until a dedicated save/mutate/load
+round-trip proves that partial PEC filtering is safe.
 """
 
 import copy
@@ -85,6 +91,40 @@ def _deepspeed_group_filter(optimizer, model, index, keep):
     return filtered, dropped
 
 
+def _is_zero3_optimizer(optimizer) -> bool:
+    """Detect DeepSpeed's stage-3 optimizer without importing DeepSpeed."""
+    cls_name = type(optimizer).__name__.lower()
+    if "stage3" in cls_name or "zero3" in cls_name:
+        return True
+    return any(
+        hasattr(optimizer, attr)
+        for attr in (
+            "fp32_partitioned_groups_flat",
+            "fp16_partitioned_groups_flat",
+            "fp16_partitioned_groups",
+            "sub_group_to_group_id",
+        )
+    )
+
+
+def _zero3_group_filter(optimizer, model, index, keep):
+    """Preserve the full rank-local ZeRO-3 optimizer state.
+
+    Stage-3 ``state_dict()`` contains both the flattened fp32 partitions and
+    the wrapped optimizer state.  PEC filtering those independently is unsafe
+    unless the sub-group key order is verified end to end: dropping a
+    ``state`` entry while leaving ``fp32_flat_groups`` in place can restore
+    momentum/variance for the wrong expert.  Save the complete rank-local
+    partition instead; the model shards remain PEC-filtered.
+    """
+    if not _is_zero3_optimizer(optimizer):
+        return None
+    state_dict = optimizer.state_dict()
+    # Top-level copy is sufficient: callers save immediately and do not mutate
+    # the returned tensors in place.
+    return copy.copy(state_dict), 0
+
+
 def filter_optimizer_state_dict(optimizer, model, index, selected_by_layer):
     """Return ``(filtered_state_dict, dropped_count)`` for a PEC selection.
 
@@ -96,6 +136,10 @@ def filter_optimizer_state_dict(optimizer, model, index, selected_by_layer):
     for layer, ids in selected_by_layer.items():
         for eid in ids:
             keep.add((int(layer), int(eid)))
+
+    zero3_result = _zero3_group_filter(optimizer, model, index, keep)
+    if zero3_result is not None:
+        return zero3_result
 
     deepspeed_result = _deepspeed_group_filter(
         optimizer, model, index, keep)

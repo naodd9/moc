@@ -3,12 +3,15 @@
 # Usage: ./run_training.sh <config.json> | --profile <name>
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST_HELPER="$SCRIPT_DIR/tools/write_run_manifest.sh"
+
 # ---- resolve config -------------------------------------------------------
 if [[ "${1:-}" == "--profile" ]]; then
   PROFILE="${2:?profile name required}"
   CONFIG=$(mktemp)
   jq -n --arg p "$PROFILE" \
-    '{model_profile:$p, paths:{models_file:"./models.json", deepspeed_config:"./ds_config_moc_zero2.json"}}' > "$CONFIG"
+    '{model_profile:$p, paths:{models_file:"./models.json", deepspeed_config:"./ds_config_moc_zero3.json"}}' > "$CONFIG"
 else
   CONFIG="${1:?Usage: $0 <config.json> | --profile <name>}"
   [[ -f "$CONFIG" ]] || { echo "config not found: $CONFIG" >&2; exit 1; }
@@ -51,7 +54,7 @@ export LOCAL_WORLD_SIZE=$(getn '.parallelism.num_gpus' '4')
 # ---- paths ---------------------------------------------------------------
 MODEL_PATH=$(get '.paths.model_path? // empty')
 DATASET_PATH=$(get '.paths.dataset_path? // empty')
-CONFIG_FILE=$(getn '.paths.deepspeed_config' './ds_config_moc_zero2.json')
+CONFIG_FILE=$(getn '.paths.deepspeed_config' './ds_config_moc_zero3.json')
 SAVE_DIR=$(getn '.paths.save_dir' './checkpoints/moe_run')
 LOG_DIR=$(getn '.paths.log_dir' '/dev/shm/flashdiff_logs')
 DFS_DIR=$(get '.runtime.dfs_dir? // empty')
@@ -102,6 +105,24 @@ RUN_ID=$(getn '.runtime.run_id' '')
 [[ -z "$RUN_ID" ]] && RUN_ID=$(date +%Y%m%d_%H%M%S)
 mkdir -p "$SAVE_DIR" "$LOG_DIR"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
+ZERO_STAGE=$(jq -r '.zero_optimization.stage // empty' "$CONFIG_FILE" 2>/dev/null || true)
+DP_SIZE=$((NUM_GPUS / (TP_SIZE * PP_SIZE)))
+IS_MOE=$(jq -r '
+  (.model.num_experts // 1) as $n
+  | (if ($n | type) == "array" then ($n | max) else $n end) > 1
+' "$EFFECTIVE" 2>/dev/null || echo false)
+PIPELINE_ENGINE="auto"
+if [[ "$IS_MOE" == "true" || "$ZERO_STAGE" == "3" ]]; then
+  PIPELINE_ENGINE="disabled"
+fi
+if [[ "$(jq -r '._moc_status // empty' "$CONFIG_FILE" 2>/dev/null || true)" == "deprecated" ]]; then
+  echo "WARNING: $CONFIG_FILE is a deprecated ZeRO-2 fallback; prefer ds_config_moc_zero3.json" >&2
+fi
+"$MANIFEST_HELPER" "$SAVE_DIR/run_manifest.json" \
+  "run_training.sh" "$RUN_ID" "$ZERO_STAGE" "$NUM_GPUS" "$EP_SIZE" \
+  "$TP_SIZE" "$PP_SIZE" "$DP_SIZE" "$MOC_ENABLE" "$CONFIG_FILE" \
+  "$PIPELINE_ENGINE"
+echo "[run_manifest] zero_stage=${ZERO_STAGE:-unknown} world=$NUM_GPUS dp=$DP_SIZE ep=$EP_SIZE tp=$TP_SIZE pp=$PP_SIZE manifest=$SAVE_DIR/run_manifest.json"
 export MOC_ENABLE MOC_TWO_LEVEL MOC_ASYNC MOC_ADAPTIVE_K
 export MOC_K_SNAPSHOT MOC_K_PERSIST MOC_SHARDING MOC_SELECTION MOC_PLT_THRESHOLD
 export MOC_SHARDING_STRATEGY="$MOC_SHARDING"
@@ -146,6 +167,7 @@ TRAIN_CMD=(
   $REPLAY_FLAG --deepspeed --deepspeed_config "$CONFIG_FILE"
   --compressor "$COMPRESSOR" --compress-ratio "$COMPRESS_RATIO"
 )
+[[ "$IS_MOE" == "true" ]] && TRAIN_CMD+=(--no-pipeline-parallel)
 [[ "$USE_DIFF" == "true" ]] && TRAIN_CMD+=(--use-diff)
 [[ -n "$DFS_DIR" ]] && TRAIN_CMD+=(--dfs-dir "$DFS_DIR")
 if [[ "$MOC_ENABLE" == "true" ]]; then

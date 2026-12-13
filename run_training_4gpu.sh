@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST_HELPER="$SCRIPT_DIR/tools/write_run_manifest.sh"
+
 if [[ -x /home/naod/miniconda3/envs/naod_env/bin/deepspeed ]]; then
     export PATH="/home/naod/miniconda3/envs/naod_env/bin:$PATH"
 fi
@@ -37,6 +40,19 @@ LOG_DIR=$(getn '.paths.log_dir' './checkpoints/moc_logs')
 mkdir -p "$SAVE_DIR" "$LOG_DIR"
 RUN_ID="$(date +%Y%m%d_%H%M%S)"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
+CONFIG_FILE="./ds_config_moc_zero3.json"
+TP_SIZE=1
+PP_SIZE=1
+EP_SIZE=4
+ZERO_STAGE=$(jq -r '.zero_optimization.stage // empty' "$CONFIG_FILE" 2>/dev/null || true)
+DP_SIZE=$((NUM_GPUS / (TP_SIZE * PP_SIZE)))
+if [[ "$(jq -r '._moc_status // empty' "$CONFIG_FILE" 2>/dev/null || true)" == "deprecated" ]]; then
+    echo "WARNING: $CONFIG_FILE is a deprecated ZeRO-2 fallback; prefer ds_config_moc_zero3.json" >&2
+fi
+"$MANIFEST_HELPER" "$SAVE_DIR/run_manifest.json" \
+    "run_training_4gpu.sh" "$RUN_ID" "$ZERO_STAGE" "$NUM_GPUS" "$EP_SIZE" \
+    "$TP_SIZE" "$PP_SIZE" "$DP_SIZE" "true" "$CONFIG_FILE" "disabled"
+echo "[run_manifest] zero_stage=${ZERO_STAGE:-unknown} world=$NUM_GPUS dp=$DP_SIZE ep=$EP_SIZE tp=$TP_SIZE pp=$PP_SIZE manifest=$SAVE_DIR/run_manifest.json"
 
 export MOC_ENABLE=true MOC_TWO_LEVEL=true MOC_ASYNC=true
 export MOC_K_SNAPSHOT=1 MOC_K_PERSIST=1
@@ -50,13 +66,14 @@ mkdir -p "$MOC_RAM_ROOT" "$MOC_DISK_ROOT"
 TRAIN_CMD=(
     deepspeed --num_gpus "$NUM_GPUS" --master_port "$MASTER_PORT"
     train.py
-    --deepspeed --deepspeed_config ./ds_config_moc_zero2.json
+    --deepspeed --deepspeed_config "$CONFIG_FILE"
     --dataset wikitext-103
     --model-path /home/shujie/models/gpt2-xl
     --seq-length 512
     --lr 1e-4
-    --ep-size 4
+    --ep-size "$EP_SIZE"
     --num-experts 4
+    --no-pipeline-parallel
     --moe-top-k 2
     --moe-every-n 2
     --aux-loss-weight 0.01

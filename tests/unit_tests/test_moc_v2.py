@@ -28,16 +28,25 @@ from megatron.moc.dist_optimizer import (
     save_parameter_state,
 )
 from megatron.moc.dynamic_k import DynamicKManager
-from megatron.moc.expert_selection import sequential_select
+from megatron.moc.expert_selection import ep_local_experts, sequential_select
 from megatron.moc.fault_detector import FaultDetector
 from megatron.moc.optimizer_state import (
     build_index_to_name,
     filter_optimizer_state_dict,
 )
 from megatron.moc.index import MoCIndex
-from megatron.moc.parallel_state import MoCParallelState
+from megatron.moc.parallel_state import (
+    MoCParallelState,
+    get_local_expert_indices,
+    local_to_global_expert_indices,
+)
 from megatron.moc.param_index import ModelParamIndex
-from megatron.moc.pec import compute_checkpoint_size, filter_state_dict_for_pec
+from megatron.moc.pec import (
+    PartialExpertsCheckpointer,
+    canonical_union_selection,
+    compute_checkpoint_size,
+    filter_state_dict_for_pec,
+)
 from megatron.moc.persist import write_persist
 from megatron.moc.plt_tracker import PLTTracker
 from megatron.moc.recovery import load_two_level, missing_experts_per_layer
@@ -145,15 +154,14 @@ class TestSequentialSelection(unittest.TestCase):
             8, 2, layer_idx=0, checkpoint_idx=1, rank=0,
             ep_rank=0, ep_size=2)
 
-        self.assertEqual(res0, [0, 2])
-        self.assertEqual(res1, [4, 6])
+        self.assertEqual(res0, [0, 1])
+        self.assertEqual(res1, [2, 3])
         self.assertTrue(set(res0).isdisjoint(res1))
 
         odd = sequential_select(
             8, 2, layer_idx=0, checkpoint_idx=0, rank=0,
             ep_rank=1, ep_size=2)
-        self.assertTrue(all(eid % 2 == 1 for eid in odd))
-        self.assertEqual(len(odd), 2)
+        self.assertEqual(odd, [4, 5])
 
 
 class TestShardingPlan(unittest.TestCase):
@@ -797,6 +805,53 @@ class TestDistributedOptimizerState(unittest.TestCase):
             restored = FakeDistributedOptimizer()
             self.assertTrue(load_parameter_state(restored, directory))
             self.assertEqual(restored.loaded, "distributed-state")
+
+
+class TestChunk3ExpertMapping(unittest.TestCase):
+    def test_deepspeed_contiguous_local_to_global_mapping(self):
+        self.assertEqual(
+            local_to_global_expert_indices(8, ep_rank=0, ep_size=2),
+            [0, 1, 2, 3])
+        self.assertEqual(
+            local_to_global_expert_indices(8, ep_rank=1, ep_size=2),
+            [4, 5, 6, 7])
+        self.assertEqual(ep_local_experts(8, ep_rank=1, ep_size=2),
+                         [4, 5, 6, 7])
+
+        module = types.SimpleNamespace(
+            num_experts=8, ep_size=2, ep_rank=1)
+        self.assertEqual(get_local_expert_indices(module), [4, 5, 6, 7])
+
+    def test_canonical_union_drives_global_expert_load(self):
+        model = FakeModel(n_layers=1, n_experts=4)
+        index = ModelParamIndex(model)
+        selection = {0: [0, 1, 2]}
+        loads = []
+        owners = []
+        for rank in (0, 1, 2, 3):
+            pstate = _pstate(dp_rank=rank, dp_size=4,
+                             ep_rank=rank % 2, ep_size=2)
+            plan = build_sharding_plan(
+                index, pstate, selection, strategy="ee_an")
+            loads.append(dict(plan.expert_load))
+            owners.append(dict(plan.bucket_owner))
+        self.assertTrue(all(load == loads[0] for load in loads))
+        self.assertTrue(all(owner == owners[0] for owner in owners))
+        self.assertNotEqual(loads[0][0], loads[0][1])
+
+    def test_canonical_union_contains_every_ep_rank_selection(self):
+        pec = PartialExpertsCheckpointer(
+            k=1, strategy="sequential", num_experts=8,
+            num_moe_layers=1, k_snapshot=1, ep_rank=0, ep_size=2,
+            moe_layer_indices=[0])
+        union = canonical_union_selection(pec, checkpoint_idx=0)
+        local0 = pec.select_for_all_layers(
+            checkpoint_idx=0, rank=0, ep_rank=0)
+        local1 = pec.select_for_all_layers(
+            checkpoint_idx=0, rank=1, ep_rank=1)
+        self.assertEqual(
+            set(union[0]), set(local0[0]) | set(local1[0]))
+        self.assertTrue(any(eid >= 4 for eid in union[0]))
 
 
 if __name__ == "__main__":

@@ -23,8 +23,11 @@ from megatron.model.rotary_pos_embedding import apply_rotary_pos_emb
 from megatron.model.utils import attention_mask_func, openai_gelu, erf_gelu
 import deepspeed
 from deepspeed.moe.layer import MoE
+from deepspeed.moe.experts import Experts
+from deepspeed.moe.sharded_moe import MOELayer, TopKGate
 from deepspeed.accelerator import get_accelerator
 from deepspeed.sequence.fpdt_layer import FPDT_FFN, FPDT_Attention
+from megatron.moc.zero3 import override_zero_init_group
 
 try:
     from deepspeed.sequence.layer import DistributedAttention
@@ -985,6 +988,116 @@ def launch_chunk_attention(args, config):
                             enable_offloading=args.ds_sequence_parallel_fpdt_offloading)
 
 
+class _AutoEPZero3Expert(torch.nn.Module):
+    """Simple SwiGLU expert source module for DeepSpeed AutoEP."""
+
+    def __init__(self, hidden_size, ffn_hidden_size):
+        super().__init__()
+        self.gate_proj = torch.nn.Linear(
+            hidden_size, ffn_hidden_size, bias=False)
+        self.up_proj = torch.nn.Linear(
+            hidden_size, ffn_hidden_size, bias=False)
+        self.down_proj = torch.nn.Linear(
+            ffn_hidden_size, hidden_size, bias=False)
+
+
+class _AutoEPZero3Source(torch.nn.Module):
+    """Source module consumed by DeepSpeed AutoEP for ZeRO-3 MoE."""
+
+    def __init__(self, hidden_size, ffn_hidden_size, num_experts):
+        super().__init__()
+        self.gate = torch.nn.Linear(hidden_size, num_experts, bias=False)
+        self.experts = torch.nn.ModuleList([
+            _AutoEPZero3Expert(hidden_size, ffn_hidden_size)
+            for _ in range(num_experts)
+        ])
+
+
+class _MegatronAutoEPZero3MoE(torch.nn.Module):
+    """Megatron-facing wrapper around DeepSpeed AutoEP for ZeRO-3."""
+
+    def __init__(self, autoep_layer, hidden_size, num_experts, ep_size):
+        super().__init__()
+        self.autoep = autoep_layer
+        self.hidden_size = int(hidden_size)
+        self.num_experts = int(num_experts)
+        self.ep_size = int(ep_size)
+        self.ep_rank = int(getattr(autoep_layer, "ep_rank", 0))
+        self.num_local_experts = int(
+            getattr(autoep_layer, "num_local_experts", num_experts // ep_size))
+        self.local_expert_indices = list(range(
+            self.ep_rank * self.num_local_experts,
+            self.ep_rank * self.num_local_experts + self.num_local_experts))
+        self.experts = getattr(autoep_layer, "experts", None)
+        self.gate = getattr(autoep_layer, "router", None)
+        self.deepspeed_moe = autoep_layer
+        self.router = getattr(autoep_layer, "router", None)
+        self.use_residual = False
+
+    def get_token_counts(self):
+        tensor = getattr(self.autoep, "tokens_per_expert", None)
+        if tensor is None:
+            return None
+        return [int(x) for x in tensor.detach().reshape(-1).tolist()]
+
+    def forward(self, hidden_states):
+        # Megatron uses [seq, batch, hidden]; AutoEP uses [batch, seq, hidden].
+        original_shape = hidden_states.shape
+        transposed = hidden_states.permute(1, 0, 2).contiguous()
+        output = self.autoep(transposed)
+        output = output.permute(1, 0, 2).contiguous()
+        moe_loss = torch.zeros(
+            (), device=hidden_states.device, dtype=hidden_states.dtype)
+        return output, moe_loss, None
+
+
+def _build_zero3_moe(args, config, num_experts,
+                     enable_expert_tensor_parallelism):
+    """Source MoE module consumed by DeepSpeed AutoEP under ZeRO-3.
+
+    AutoEP replaces this module during ``deepspeed.initialize`` with an
+    ``AutoEPMoELayer``.  Keep it a plain source container (not an
+    ``AutoEPMoELayer``) so its parameters are first ZeRO-initialized and then
+    repartitioned over the EDP group by the engine transform.
+    """
+    hidden_size = int(config.hidden_size)
+    ffn_hidden_size = int(config.ffn_hidden_size)
+    ep_size = int(args.moe_expert_parallel_size)
+
+    # Patch DeepSpeed's AutoEP layer class once so the engine-created
+    # replacement preserves Megatron's [seq, batch, hidden] tensor contract.
+    try:
+        import deepspeed.module_inject.auto_ep_layer as _autoep_module
+        if getattr(_autoep_module, "AutoEPMoELayer", None) is not _MegatronAutoEPZero3MoE:
+            _autoep_module.AutoEPMoELayer = _MegatronAutoEPZero3MoE
+    except Exception:
+        pass
+
+    source = _AutoEPZero3Source(hidden_size, ffn_hidden_size, int(num_experts))
+    source.num_experts = int(num_experts)
+    source.ep_size = ep_size
+    source.ep_rank = 0
+    source.top_k = int(getattr(args, "topk", 1) or 1)
+    source.local_expert_indices = list(range(int(num_experts)))
+    return source
+
+
+class _MegatronAutoEPZero3MoE(
+        __import__("deepspeed.module_inject.auto_ep_layer", fromlist=["AutoEPMoELayer"]).AutoEPMoELayer):
+    """AutoEP replacement with Megatron tensor layout and return contract."""
+
+    def forward(self, hidden_states):
+        original = hidden_states
+        transposed = hidden_states.permute(1, 0, 2).contiguous()
+        output = super().forward(transposed)
+        if isinstance(output, tuple):
+            output = output[0]
+        output = output.permute(1, 0, 2).contiguous()
+        moe_loss = torch.zeros(
+            (), device=original.device, dtype=original.dtype)
+        return output, moe_loss, None
+
+
 class ParallelTransformerLayer(MegatronModule):
     """A single transformer layer.
 
@@ -1091,21 +1204,26 @@ class ParallelTransformerLayer(MegatronModule):
                 self.mlp = ParallelMLP(config)
             else: # DeepSpeed's MoE
                 enable_expert_tensor_parallelism = args.enable_expert_tensor_parallelism
-                self.mlp = MoE(args.hidden_size,
-                               ParallelMLP(config,
-                                           moe=True,
-                                           enable_expert_tensor_parallelism=enable_expert_tensor_parallelism),
-                               num_experts=self.num_experts,
-                               ep_size=args.moe_expert_parallel_size,
-                               k=args.topk,
-                               use_residual=(args.mlp_type == 'residual'),
-                               capacity_factor=args.moe_train_capacity_factor,
-                               eval_capacity_factor=args.moe_eval_capacity_factor,
-                               min_capacity=args.moe_min_capacity,
-                               drop_tokens=args.moe_token_dropping,
-                               use_tutel=args.use_tutel,
-                               enable_expert_tensor_parallelism=enable_expert_tensor_parallelism,
-                               top2_2nd_expert_sampling=args.moe_top2_2nd_expert_sampling)
+                if int(getattr(args, "zero_stage", 0) or 0) == 3:
+                    self.mlp = _build_zero3_moe(
+                        args, config, self.num_experts,
+                        enable_expert_tensor_parallelism)
+                else:
+                    self.mlp = MoE(args.hidden_size,
+                                   ParallelMLP(config,
+                                               moe=True,
+                                               enable_expert_tensor_parallelism=enable_expert_tensor_parallelism),
+                                   num_experts=self.num_experts,
+                                   ep_size=args.moe_expert_parallel_size,
+                                   k=args.topk,
+                                   use_residual=(args.mlp_type == 'residual'),
+                                   capacity_factor=args.moe_train_capacity_factor,
+                                   eval_capacity_factor=args.moe_eval_capacity_factor,
+                                   min_capacity=args.moe_min_capacity,
+                                   drop_tokens=args.moe_token_dropping,
+                                   use_tutel=args.use_tutel,
+                                   enable_expert_tensor_parallelism=enable_expert_tensor_parallelism,
+                                   top2_2nd_expert_sampling=args.moe_top2_2nd_expert_sampling)
 
         # Set bias+dropout+add fusion grad_enable execution handler.
         TORCH_MAJOR = int(torch.__version__.split('.')[0])

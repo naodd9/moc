@@ -432,7 +432,11 @@ def _prepare_moc_metadata(args):
                                         rank=getattr(getattr(args, 'moc_pstate', None), 'ep_rank', 0),
                                         num_layers=num_moe_layers,
                                         update_counts=update_counts)
-    metadata = pec.make_metadata(selected, plt=plt_value)
+    from megatron.moc.pec import canonical_union_selection
+    canonical = canonical_union_selection(
+        pec, checkpoint_idx=checkpoint_idx,
+        update_counts=update_counts)
+    metadata = pec.make_metadata(canonical, plt=plt_value)
     if moe_layer_indices is not None:
         metadata.experts_per_layer = dict(
             getattr(args.moc_index, 'experts_per_layer', {}))
@@ -447,7 +451,8 @@ def _prepare_moc_metadata(args):
             strategy = getattr(args, 'moc_resolved_strategy', None) or \
                 getattr(args, 'moc_sharding_strategy', 'none')
             args.moc_plan = build_sharding_plan(
-                args.moc_index, args.moc_pstate, selected, strategy=strategy)
+                args.moc_index, args.moc_pstate, canonical,
+                strategy=strategy)
             metadata.sharding_strategy = strategy
             metadata.sharding_plan = args.moc_plan.to_metadata()
         except Exception:
@@ -456,6 +461,7 @@ def _prepare_moc_metadata(args):
     args.moc_generation = metadata.generation
     args.moc_plt = metadata.plt
     args.moc_current_selection = selected
+    args.moc_canonical_selection = canonical
 
     try:
         print_rank_0('MoC checkpointing selected experts: {}'.format(
@@ -488,9 +494,23 @@ def _moc_selected_map(selected, args=None):
     return {i: set(ids) for i, ids in enumerate(selected)}
 
 
-def _moc_should_use_sharded_save(args):
+def _moc_zero3_active(args, model=None):
+    """Return True when the live model is ZeRO-3 partitioned."""
+    try:
+        from megatron.moc.zero3 import zero3_enabled
+        return zero3_enabled(model, args)
+    except Exception:
+        return int(getattr(args, 'zero_stage', 0) or 0) == 3
+
+
+def _moc_should_use_sharded_save(args, model=None):
     if not getattr(args, 'moc_enable', False) or not _MOC_AVAILABLE:
         return False
+    # ZeRO-3 parameters only exist as local ds_tensor partitions.  The
+    # standard full-tensor state_dict/PEC filter is invalid, so always use the
+    # shard-aware MoC saver.
+    if _moc_zero3_active(args, model):
+        return True
     strategy = getattr(args, 'moc_sharding_strategy', 'none')
     if getattr(args, 'moc_shard', False) and strategy == 'none':
         strategy = 'ee_en'
@@ -567,7 +587,7 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler):
     args = get_args()
 
     if getattr(args, 'moc_enable', False):
-        if _moc_should_use_sharded_save(args):
+        if _moc_should_use_sharded_save(args, model):
             _save_checkpoint_moc_sharded(
                 iteration, model, optimizer, opt_param_scheduler)
             return
@@ -602,11 +622,15 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler):
 
         # Arguments, iteration, and model.
         state_dict = {}
-        state_dict['args'] = args
+        try:
+            state_dict['args'] = _moc_client_args(args)
+        except Exception:
+            state_dict['args'] = args
         state_dict['checkpoint_version'] = 3.0
         state_dict['iteration'] = iteration
         state_dict['tokens'] = args.consumed_train_tokens
-        state_dict[UNIVERSAL_CHECKPOINT_INFO] = _universal_checkpoint_info(model)
+        if not getattr(args, 'deepspeed', False):
+            state_dict[UNIVERSAL_CHECKPOINT_INFO] = _universal_checkpoint_info(model)
 
         # DeepSpeed saves the model/optimizer/scheduler
         if not args.deepspeed:
@@ -635,8 +659,10 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler):
         if moc_metadata is not None:
             state_dict['moc_metadata'] = moc_metadata
 
-        # MoC PEC filtering for non-DeepSpeed checkpoints.
-        if getattr(args, 'moc_enable', False) and moc_metadata is not None and not args.deepspeed and _MOC_AVAILABLE:
+        # MoC PEC filtering for non-DeepSpeed, non-ZeRO-3 checkpoints.
+        if getattr(args, 'moc_enable', False) and moc_metadata is not None \
+                and not args.deepspeed and _MOC_AVAILABLE \
+                and not _moc_zero3_active(args, model):
             selected = moc_metadata.get('checkpointed_expert_ids', []) if isinstance(moc_metadata, dict) else getattr(moc_metadata, 'checkpointed_expert_ids', [])
             selected_map = _moc_selected_map(selected, args)
             moc_index = getattr(args, 'moc_index', None)
@@ -688,7 +714,8 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler):
                         pass
                 engine.begin_snapshot(
                     iteration, selection, persist_selection, client_state,
-                    optimizer=optimizer)
+                    optimizer=optimizer,
+                    moc_metadata=getattr(args, 'moc_metadata', None))
                 engine.flush()
                 if getattr(args, 'use_distributed_optimizer', False) and \
                         not getattr(args, 'no_save_optim', False) and \
@@ -722,7 +749,7 @@ def save_checkpoint(iteration, model, optimizer, opt_param_scheduler):
             original_state_dict = model[0].module.state_dict
             def state_dict_for_save_checkpoint_deepspeed(destination=None, prefix='', keep_vars=False):
                 sd = model[0].module.state_dict_for_save_checkpoint(prefix=prefix, keep_vars=keep_vars)
-                if getattr(args, 'moc_enable', False) and getattr(args, 'moc_metadata', None) is not None and _MOC_AVAILABLE:
+                if getattr(args, 'moc_enable', False) and getattr(args, 'moc_metadata', None) is not None and _MOC_AVAILABLE and not _moc_zero3_active(args, model):
                     moc_metadata = args.moc_metadata
                     selected = moc_metadata.get('checkpointed_expert_ids', []) if isinstance(moc_metadata, dict) else getattr(moc_metadata, 'checkpointed_expert_ids', [])
                     selected_map = _moc_selected_map(selected, args)
@@ -803,31 +830,88 @@ def fix_query_key_value_ordering(model, checkpoint_version):
     """Fix up query/key/value matrix ordering if checkpoint
     version is smaller than 2.0
     """
-    if checkpoint_version < 2.0:
-        if isinstance(model, list):
-            assert len(model)==1
-            model = model[0]
-        for name, param in model.named_parameters():
-            if name.endswith(('.query_key_value.weight', '.query_key_value.bias')):
+    if checkpoint_version >= 2.0:
+        return
+    if isinstance(model, list):
+        assert len(model) == 1
+        model = model[0]
+    def _qkv_kind(name):
+        if name.endswith(('query_key_value.weight',
+                          'query_key_value.bias')):
+            return 'qkv'
+        if name.endswith(('.key_value.weight', '.key_value.bias')) or \
+                name.endswith(('key_value.weight', 'key_value.bias')):
+            return 'kv'
+        return None
+
+    target_params = [
+        (name, param) for name, param in model.named_parameters()
+        if _qkv_kind(name) is not None
+    ]
+    try:
+        from megatron.moc.zero3 import zero3_enabled
+        zero3 = zero3_enabled(model)
+    except Exception:
+        zero3 = False
+
+    def _apply():
+        for name, param in target_params:
+            kind = _qkv_kind(name)
+            if kind == 'qkv':
                 if checkpoint_version == 0:
-                    fixed_param = _transpose_first_dim(param.data, 3, True, model)
+                    fixed_param = _transpose_first_dim(
+                        param.data, 3, True, model)
                 elif checkpoint_version == 1.0:
-                    fixed_param = _transpose_first_dim(param.data, 3, False, model)
+                    fixed_param = _transpose_first_dim(
+                        param.data, 3, False, model)
                 else:
-                    print_rank_0(f"Invalid checkpoint version {checkpoint_version}.")
+                    print_rank_0(
+                        f"Invalid checkpoint version {checkpoint_version}.")
                     sys.exit()
                 param.data.copy_(fixed_param)
-            if name.endswith(('.key_value.weight', '.key_value.bias')):
+            elif kind == 'kv':
                 if checkpoint_version == 0:
-                    fixed_param = _transpose_first_dim(param.data, 2, True, model)
+                    fixed_param = _transpose_first_dim(
+                        param.data, 2, True, model)
                 elif checkpoint_version == 1.0:
-                    fixed_param = _transpose_first_dim(param.data, 2, False, model)
+                    fixed_param = _transpose_first_dim(
+                        param.data, 2, False, model)
                 else:
-                    print_rank_0(f"Invalid checkpoint version {checkpoint_version}.")
+                    print_rank_0(
+                        f"Invalid checkpoint version {checkpoint_version}.")
                     sys.exit()
                 param.data.copy_(fixed_param)
         print_rank_0(" succesfully fixed query-key-values ordering for"
-                    " checkpoint version {}".format(checkpoint_version))
+                     " checkpoint version {}".format(checkpoint_version))
+
+    if zero3 and target_params:
+        if not torch.distributed.is_initialized():
+            raise RuntimeError(
+                "Cannot load a pre-2.0 checkpoint under ZeRO-3 without "
+                "initialized distributed state")
+        try:
+            GatheredParameters = None
+            try:
+                import deepspeed
+                zero_module = getattr(deepspeed, "zero", None)
+                GatheredParameters = getattr(
+                    zero_module, "GatheredParameters", None)
+            except Exception:
+                GatheredParameters = None
+            if GatheredParameters is None:
+                from deepspeed.runtime.zero.partition_parameters import (
+                    GatheredParameters,
+                )
+        except Exception as exc:
+            raise RuntimeError(
+                "Cannot load a pre-2.0 checkpoint under ZeRO-3: "
+                "GatheredParameters is unavailable ({})".format(exc))
+        with GatheredParameters(
+                [param for _name, param in target_params],
+                modifier_rank=0):
+            _apply()
+    else:
+        _apply()
 
 
 def _load_base_checkpoint(load_dir, rank0=False):
@@ -1058,6 +1142,7 @@ def _moc_try_load_two_level(args, model, optimizer, load_dir):
         selection = _selection_from_metadata(metadata)
         if selection:
             args.moc_current_selection = selection
+            args.moc_canonical_selection = selection
             args.moc_resolved_strategy = metadata.get(
                 "sharding_strategy",
                 getattr(args, "moc_resolved_strategy", "none"))
@@ -1103,6 +1188,9 @@ def load_checkpoint(model, optimizer, opt_param_scheduler, load_arg='load', stri
                     loaded_dir = load_dir
                     moc_loaded = True
             except Exception as exc:
+                from megatron.moc.recovery import MoCCheckpointFormatError
+                if isinstance(exc, MoCCheckpointFormatError):
+                    raise
                 print_rank_0(
                     'MoC two-level load failed ({}); falling back'.format(exc))
         if not moc_loaded:
@@ -1134,6 +1222,9 @@ def load_checkpoint(model, optimizer, opt_param_scheduler, load_arg='load', stri
                     state_dict = moc_state
                     moc_loaded = True
             except Exception as exc:
+                from megatron.moc.recovery import MoCCheckpointFormatError
+                if isinstance(exc, MoCCheckpointFormatError):
+                    raise
                 print_rank_0(
                     'MoC two-level load failed ({}); falling back'.format(exc))
         if state_dict is None:
@@ -1440,7 +1531,7 @@ def _universal_checkpoint_info(model):
     info[UNIVERSAL_CHECKPOINT_VERSION_KEY] = UNIVERSAL_CHECKPOINT_VERSION_VALUE
     info[ORIGINAL_VOCAB_SIZE] = tokenizer.vocab_size
     info[PADDED_VOCAB_SIZE] = args.padded_vocab_size
-    info.update(model[0].universal_checkpoint_info())
+    info.update(model[0].universal_checkpoint_info)
     return info
 
 def is_moc_checkpoint(state_dict):

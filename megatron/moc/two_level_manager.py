@@ -34,12 +34,15 @@ class CheckpointBuffer:
     snapshot_selection: Dict[int, List[int]] = field(default_factory=dict)
     persist_selection: Dict[int, List[int]] = field(default_factory=dict)
     client_state: Dict[str, Any] = field(default_factory=dict)
+    moc_metadata: Dict[str, Any] = field(default_factory=dict)
     event: Any = None
     snapshot_path: Optional[str] = None
     persist_path: Optional[str] = None
     error: Optional[str] = None
     optimizer_state: Dict[str, Any] = field(default_factory=dict)
     optimizer_dropped: int = 0
+    zero3: bool = False
+    zero3_shards: Dict[str, Any] = field(default_factory=dict)
     k_snapshot: Optional[int] = None
     k_persist: Optional[int] = None
     in_progress: bool = False
@@ -113,12 +116,15 @@ class TripleBufferManager:
         buf.snapshot_selection = {}
         buf.persist_selection = {}
         buf.client_state = {}
+        buf.moc_metadata = {}
         buf.event = None
         buf.snapshot_path = None
         buf.persist_path = None
         buf.error = None
         buf.optimizer_state = {}
         buf.optimizer_dropped = 0
+        buf.zero3 = False
+        buf.zero3_shards = {}
         buf.data = None
         buf.snapshot_finished = False
         buf.metadata = {}
