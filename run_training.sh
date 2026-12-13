@@ -100,7 +100,8 @@ MOC_NODE_ID=$(getn '.moc.node_id' '')
 MOC_FAILED_NODES=$(getn '.moc.failed_nodes' '')
 RUN_ID=$(getn '.runtime.run_id' '')
 [[ -z "$RUN_ID" ]] && RUN_ID=$(date +%Y%m%d_%H%M%S)
-mkdir -p "$SAVE_DIR" "$LOG_DIR"
+RANK_LOG_DIR="${RANK_LOG_DIR:-$LOG_DIR/rank_logs}"
+mkdir -p "$SAVE_DIR" "$LOG_DIR" "$RANK_LOG_DIR"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
 ZERO_STAGE=$(jq -r '.zero_optimization.stage // empty' "$CONFIG_FILE" 2>/dev/null || true)
 DP_SIZE=$((NUM_GPUS / (TP_SIZE * PP_SIZE)))
@@ -152,7 +153,8 @@ for a in "${EXTRA[@]}"; do [[ -n "$a" ]] && MODEL_ARGS+=("$a"); done
 
 # ---- build TRAIN_CMD -----------------------------------------------------
 TRAIN_CMD=(
-  deepspeed --include "localhost:${GPU_LIST}" --master_port "$MASTER_PORT" train.py
+  deepspeed --include "localhost:${GPU_LIST}" --master_port "$MASTER_PORT" \
+    --enable_each_rank_log "$RANK_LOG_DIR" train.py
   --dataset "$DATASET" --dataset-path "$DATASET_PATH" --model "$MODEL" --model-path "$MODEL_PATH"
   --epochs "$EPOCHS" --batch-size "$BATCH_SIZE" --seq-length "$SEQ_LENGTH" --lr "$LR"
   --pp-size "$PP_SIZE" --tp-size "$TP_SIZE" --ep-size "$EP_SIZE"
@@ -183,6 +185,9 @@ fi
 ((${#MODEL_ARGS[@]} > 0)) && TRAIN_CMD+=("${MODEL_ARGS[@]}")
 
 # ---- launch --------------------------------------------------------------
+free -h 2>/dev/null || true
+nvidia-smi --query-gpu=index,memory.total,memory.used \
+  --format=csv,noheader 2>/dev/null || true
 touch "$CONSOLE_LOG"
 set +e
 python -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \

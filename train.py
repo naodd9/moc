@@ -191,7 +191,8 @@ def _zero2_deprecation_message(path) -> str:
 
 
 def _prepare_ds_config(original_path, save_dir, micro_batch, grad_accum,
-                       global_batch, lr, moc_enable, stage_override=None):
+                       global_batch, lr, moc_enable, stage_override=None,
+                       ep_size=None, tp_size=None, max_experts=1):
     original = _resolve_path(original_path)
     if original is None or not original.is_file():
         raise SystemExit(
@@ -235,6 +236,54 @@ def _prepare_ds_config(original_path, save_dir, micro_batch, grad_accum,
         zero["stage3_gather_16bit_weights_on_model_save"] = False
         zero.setdefault("overlap_comm", True)
         zero.setdefault("contiguous_gradients", True)
+
+    # fp16 master weights require a fully CPU-resident optimizer and add a
+    # large host-memory allocation.  The AutoEP + CPU-offload path does not
+    # need them, so drop the flag rather than letting DeepSpeed allocate them.
+    fp16 = config.get("fp16")
+    if isinstance(fp16, dict) and fp16.get("fp16_master_weights_and_grads"):
+        print("[train.py] warning: dropping fp16_master_weights_and_grads; "
+              "MoC/AutoEP uses fp16 parameters with CPU-offloaded optimizer "
+              "state and does not allocate fp16 master weights.",
+              file=sys.stderr)
+        fp16.pop("fp16_master_weights_and_grads", None)
+
+    zero_cfg = config.get("zero_optimization", {})
+    offload_opt = zero_cfg.get("offload_optimizer") if isinstance(
+        zero_cfg, dict) else None
+    if isinstance(offload_opt, dict) and offload_opt.get("device") == "cpu":
+        # Make the CPU-offload contract explicit for DeepSpeed.
+        config["zero_force_ds_cpu_optimizer"] = True
+    if (stage >= 3 and isinstance(zero_cfg, dict)
+            and isinstance(zero_cfg.get("offload_param"), dict)):
+        print("[train.py] warning: CPU parameter offload is enabled. This "
+              "increases host RAM substantially and is not needed when "
+              "ZeRO-3 partitions parameters across the four GPUs.",
+              file=sys.stderr)
+
+    # Keep AutoEP and the Megatron EP size in lockstep.  A mismatch leaves
+    # Megatron creating EP groups of one size while AutoEP shards with another,
+    # which produces incorrect expert placement and collective hangs.
+    if stage >= 3 and int(max_experts) > 1:
+        ep_cfg = config.get("expert_parallel")
+        if not isinstance(ep_cfg, dict) or not ep_cfg.get("enabled", False):
+            raise SystemExit(
+                "MoE with ZeRO-3 requires expert_parallel.enabled=true "
+                "(DeepSpeed AutoEP). Enable it in the DeepSpeed config.")
+        ep = int(ep_size or 1)
+        tp = int(tp_size or 1)
+        experts = int(max_experts)
+        if ep <= 0 or experts % ep != 0:
+            raise SystemExit(
+                "autoep_size/ep_size={} must divide num_experts={}.".format(
+                    ep, experts))
+        ep_cfg["autoep_size"] = ep
+        ep_cfg["expert_tensor_parallel_size"] = tp
+        top_k = ep_cfg.get("top_k")
+        if top_k is not None and int(top_k) > experts:
+            raise SystemExit(
+                "expert_parallel.top_k={} exceeds num_experts={}.".format(
+                    top_k, experts))
 
     runtime = save_dir / "ds_config_runtime.json"
     runtime.parent.mkdir(parents=True, exist_ok=True)
@@ -488,7 +537,8 @@ def main():
     runtime_config, ds_config, ds_stage = _prepare_ds_config(
         original_ds_config, save_dir, micro_batch, grad_accum,
         global_batch, args.lr, moc_enable,
-        stage_override=args.zero_stage)
+        stage_override=args.zero_stage, ep_size=args.ep_size,
+        tp_size=args.tp_size, max_experts=max_experts)
     if ds_stage >= 3 and int(args.pp_size) > 1:
         raise SystemExit(
             "DeepSpeed ZeRO-3 is incompatible with pipeline parallelism; "

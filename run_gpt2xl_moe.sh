@@ -17,7 +17,6 @@ export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-0}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 # Pin to the four 24 GiB RTX 3090s on the production host.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 export MOC_STRICT_ZERO3=1
@@ -37,7 +36,8 @@ MODEL_PATH="${MODEL_PATH:-/home/shujie/models/gpt2-xl}"
 DATASET_PATH="${DATASET_PATH:-}"
 SAVE_DIR="${SAVE_DIR:-./checkpoints/gpt2xl_moe}"
 LOG_DIR="${LOG_DIR:-/dev/shm/moc_logs}"
-mkdir -p "$SAVE_DIR" "$LOG_DIR"
+RANK_LOG_DIR="${RANK_LOG_DIR:-$LOG_DIR/rank_logs}"
+mkdir -p "$SAVE_DIR" "$LOG_DIR" "$RANK_LOG_DIR"
 if [[ -z "$DATASET_PATH" ]]; then
     echo "DATASET_PATH must point to a preprocessed Megatron .bin/.idx prefix" >&2
     exit 1
@@ -90,6 +90,7 @@ export MOC_PLT_THRESHOLD
 # -----------------------------
 TRAIN_CMD=(
     deepspeed --num_gpus "$NUM_GPUS" --master_port "$MASTER_PORT"
+    --enable_each_rank_log "$RANK_LOG_DIR"
     train.py
     --deepspeed --deepspeed_config "$CONFIG_FILE"
     --model-path "$MODEL_PATH"
@@ -131,6 +132,9 @@ TRAIN_CMD=(
     --moc-plt-threshold "$MOC_PLT_THRESHOLD"
 )
 
+free -h 2>/dev/null || true
+nvidia-smi --query-gpu=index,memory.total,memory.used \
+    --format=csv,noheader 2>/dev/null || true
 printf 'Launching: '; printf '%q ' "${TRAIN_CMD[@]}"; echo
 "${TRAIN_CMD[@]}" > "$CONSOLE_LOG" 2>&1
 EXIT_CODE=$?

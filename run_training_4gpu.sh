@@ -39,13 +39,16 @@ export NCCL_IB_DISABLE=1
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 export NCCL_SHM_DISABLE="${NCCL_SHM_DISABLE:-0}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-NUM_GPUS=4
+NUM_GPUS="${NUM_GPUS:-4}"
+NUM_EXPERTS="${NUM_EXPERTS:-8}"
+MOE_EVERY_N="${MOE_EVERY_N:-2}"
+SEQ_LENGTH="${SEQ_LENGTH:-512}"
 MASTER_PORT=$(getn '.parallelism.master_port' '29501')
 SAVE_DIR=$(getn '.paths.save_dir' './checkpoints/gpt2xl_4gpu')
 LOG_DIR=$(getn '.paths.log_dir' './checkpoints/moc_logs')
-mkdir -p "$SAVE_DIR" "$LOG_DIR"
+RANK_LOG_DIR="${RANK_LOG_DIR:-$LOG_DIR/rank_logs}"
+mkdir -p "$SAVE_DIR" "$LOG_DIR" "$RANK_LOG_DIR"
 RUN_ID="$(date +%Y%m%d_%H%M%S)"
 CONSOLE_LOG="$LOG_DIR/console_${RUN_ID}.log"
 CONFIG_FILE="./ds_config_moe_3090.json"
@@ -70,18 +73,19 @@ export MOC_PLT_THRESHOLD=0.0375
 
 TRAIN_CMD=(
     deepspeed --num_gpus "$NUM_GPUS" --master_port "$MASTER_PORT"
+    --enable_each_rank_log "$RANK_LOG_DIR"
     train.py
     --deepspeed --deepspeed_config "$CONFIG_FILE"
     --dataset wikitext-103
     --dataset-path "$DATASET_PATH"
     --model-path /home/shujie/models/gpt2-xl
-    --seq-length 512
+    --seq-length "$SEQ_LENGTH"
     --lr 1e-4
     --ep-size "$EP_SIZE"
-    --num-experts 8
+    --num-experts "$NUM_EXPERTS"
     --no-pipeline-parallel
     --moe-top-k 2
-    --moe-every-n 2
+    --moe-every-n "$MOE_EVERY_N"
     --aux-loss-weight 0.0
     --batch-size 1
     --gradient-accumulation-steps 1
@@ -99,12 +103,14 @@ TRAIN_CMD=(
     --moc-selection sequential
     --moc-plt-threshold 0.0375
     --no-masked-softmax-fusion
+    --cpu-optimizer
+    --fp16-optimizer-states
     --no-gradient-accumulation-fusion
     --n-layer 48
     --n-embd 1600
     --n-head 25
     --n-inner 6400
-    --n-positions 512
+    --n-positions "$SEQ_LENGTH"
     --dense-ffn 6400
     --expert-ffn 6400
     --activation-function gelu
@@ -113,6 +119,9 @@ TRAIN_CMD=(
     --recompute-method uniform
 )
 
+free -h 2>/dev/null || true
+nvidia-smi --query-gpu=index,memory.total,memory.used \
+    --format=csv,noheader 2>/dev/null || true
 printf 'Launching: '; printf '%q ' "${TRAIN_CMD[@]}"; echo
 "${TRAIN_CMD[@]}" > "$CONSOLE_LOG" 2>&1
 EXIT_CODE=$?

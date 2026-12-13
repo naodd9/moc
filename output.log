@@ -1,0 +1,422 @@
+[2026-12-13 21:15:42,168] [WARNING] [runner.py:214:fetch_hostfile] Unable to find hostfile, will proceed with training with local resources only.
+Detected VISIBLE_DEVICES=0,1,2,3: setting --include=localhost:0,1,2,3
+[2026-12-13 21:15:42,169] [INFO] [runner.py:618:main] cmd = /home/naod/miniconda3/envs/naod_env/bin/python -u -m deepspeed.launcher.launch --world_info=eyJsb2NhbGhvc3QiOiBbMCwgMSwgMiwgM119 --master_addr=127.0.0.1 --master_port=29501 --enable_each_rank_log=None --log_level=info train.py --deepspeed --deepspeed_config ./ds_config_moc_zero3.json --model-path /home/shujie/models/gpt2-xl --n-layer 48 --n-embd 1600 --n-head 25 --n-inner 6400 --seq-length 512 --n-positions 512 --tp-size 1 --pp-size 1 --batch-size 1 --global-batch-size 4 --lr 1e-4 --num-experts 8 --moe-top-k 2 --moe-every-n 2 --aux-loss-weight 0 --capacity-factor 1.25 --recompute-granularity full --recompute-method uniform --ep-size 4 --no-pipeline-parallel --save-dir ./checkpoints/gpt2xl_moe --exp-name gpt2xl_moe --seed 42 --train-iters 20 --save-interval 10 --no-replay-metadata --no-masked-softmax-fusion --no-gradient-accumulation-fusion
+[2026-12-13 21:15:44,789] [INFO] [launch.py:145:main] 0 NCCL_IB_DISABLE=1
+[2026-12-13 21:15:44,790] [INFO] [launch.py:152:main] WORLD INFO DICT: {'localhost': [0, 1, 2, 3]}
+[2026-12-13 21:15:44,790] [INFO] [launch.py:158:main] nnodes=1, num_local_procs=4, node_rank=0
+[2026-12-13 21:15:44,790] [INFO] [launch.py:169:main] global_rank_mapping=defaultdict(<class 'list'>, {'localhost': [0, 1, 2, 3]})
+[2026-12-13 21:15:44,790] [INFO] [launch.py:170:main] dist_world_size=4
+[2026-12-13 21:15:44,790] [INFO] [launch.py:174:main] Setting CUDA_VISIBLE_DEVICES=0,1,2,3
+[2026-12-13 21:15:44,809] [INFO] [launch.py:245:main] process 2866021 spawned with command: ['/home/naod/miniconda3/envs/naod_env/bin/python', '-u', 'train.py', '--local_rank=0', '--deepspeed', '--deepspeed_config', './ds_config_moc_zero3.json', '--model-path', '/home/shujie/models/gpt2-xl', '--n-layer', '48', '--n-embd', '1600', '--n-head', '25', '--n-inner', '6400', '--seq-length', '512', '--n-positions', '512', '--tp-size', '1', '--pp-size', '1', '--batch-size', '1', '--global-batch-size', '4', '--lr', '1e-4', '--num-experts', '8', '--moe-top-k', '2', '--moe-every-n', '2', '--aux-loss-weight', '0', '--capacity-factor', '1.25', '--recompute-granularity', 'full', '--recompute-method', 'uniform', '--ep-size', '4', '--no-pipeline-parallel', '--save-dir', './checkpoints/gpt2xl_moe', '--exp-name', 'gpt2xl_moe', '--seed', '42', '--train-iters', '20', '--save-interval', '10', '--no-replay-metadata', '--no-masked-softmax-fusion', '--no-gradient-accumulation-fusion']
+[2026-12-13 21:15:44,818] [INFO] [launch.py:245:main] process 2866145 spawned with command: ['/home/naod/miniconda3/envs/naod_env/bin/python', '-u', 'train.py', '--local_rank=1', '--deepspeed', '--deepspeed_config', './ds_config_moc_zero3.json', '--model-path', '/home/shujie/models/gpt2-xl', '--n-layer', '48', '--n-embd', '1600', '--n-head', '25', '--n-inner', '6400', '--seq-length', '512', '--n-positions', '512', '--tp-size', '1', '--pp-size', '1', '--batch-size', '1', '--global-batch-size', '4', '--lr', '1e-4', '--num-experts', '8', '--moe-top-k', '2', '--moe-every-n', '2', '--aux-loss-weight', '0', '--capacity-factor', '1.25', '--recompute-granularity', 'full', '--recompute-method', 'uniform', '--ep-size', '4', '--no-pipeline-parallel', '--save-dir', './checkpoints/gpt2xl_moe', '--exp-name', 'gpt2xl_moe', '--seed', '42', '--train-iters', '20', '--save-interval', '10', '--no-replay-metadata', '--no-masked-softmax-fusion', '--no-gradient-accumulation-fusion']
+[2026-12-13 21:15:44,833] [INFO] [launch.py:245:main] process 2866148 spawned with command: ['/home/naod/miniconda3/envs/naod_env/bin/python', '-u', 'train.py', '--local_rank=2', '--deepspeed', '--deepspeed_config', './ds_config_moc_zero3.json', '--model-path', '/home/shujie/models/gpt2-xl', '--n-layer', '48', '--n-embd', '1600', '--n-head', '25', '--n-inner', '6400', '--seq-length', '512', '--n-positions', '512', '--tp-size', '1', '--pp-size', '1', '--batch-size', '1', '--global-batch-size', '4', '--lr', '1e-4', '--num-experts', '8', '--moe-top-k', '2', '--moe-every-n', '2', '--aux-loss-weight', '0', '--capacity-factor', '1.25', '--recompute-granularity', 'full', '--recompute-method', 'uniform', '--ep-size', '4', '--no-pipeline-parallel', '--save-dir', './checkpoints/gpt2xl_moe', '--exp-name', 'gpt2xl_moe', '--seed', '42', '--train-iters', '20', '--save-interval', '10', '--no-replay-metadata', '--no-masked-softmax-fusion', '--no-gradient-accumulation-fusion']
+[2026-12-13 21:15:44,845] [INFO] [launch.py:245:main] process 2866379 spawned with command: ['/home/naod/miniconda3/envs/naod_env/bin/python', '-u', 'train.py', '--local_rank=3', '--deepspeed', '--deepspeed_config', './ds_config_moc_zero3.json', '--model-path', '/home/shujie/models/gpt2-xl', '--n-layer', '48', '--n-embd', '1600', '--n-head', '25', '--n-inner', '6400', '--seq-length', '512', '--n-positions', '512', '--tp-size', '1', '--pp-size', '1', '--batch-size', '1', '--global-batch-size', '4', '--lr', '1e-4', '--num-experts', '8', '--moe-top-k', '2', '--moe-every-n', '2', '--aux-loss-weight', '0', '--capacity-factor', '1.25', '--recompute-granularity', 'full', '--recompute-method', 'uniform', '--ep-size', '4', '--no-pipeline-parallel', '--save-dir', './checkpoints/gpt2xl_moe', '--exp-name', 'gpt2xl_moe', '--seed', '42', '--train-iters', '20', '--save-interval', '10', '--no-replay-metadata', '--no-masked-softmax-fusion', '--no-gradient-accumulation-fusion']
+[MoC-Runtime] Effective ZeRO Stage: 3 | Expert Partitioning: EDP | world_size=4 | dp_size=4 | ep_size=4 | tp_size=1 | pp_size=1 | pipeline_engine=disabled
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:250: FutureWarning: `torch.cuda.amp.custom_fwd(args...)` is deprecated. Please use `torch.amp.custom_fwd(args..., device_type='cuda')` instead.
+  def forward(ctx, input, weight, bias, gradient_accumulation_fusion,
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:288: FutureWarning: `torch.cuda.amp.custom_bwd(args...)` is deprecated. Please use `torch.amp.custom_bwd(args..., device_type='cuda')` instead.
+  def backward(ctx, grad_output):
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:250: FutureWarning: `torch.cuda.amp.custom_fwd(args...)` is deprecated. Please use `torch.amp.custom_fwd(args..., device_type='cuda')` instead.
+  def forward(ctx, input, weight, bias, gradient_accumulation_fusion,
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:288: FutureWarning: `torch.cuda.amp.custom_bwd(args...)` is deprecated. Please use `torch.amp.custom_bwd(args..., device_type='cuda')` instead.
+  def backward(ctx, grad_output):
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:250: FutureWarning: `torch.cuda.amp.custom_fwd(args...)` is deprecated. Please use `torch.amp.custom_fwd(args..., device_type='cuda')` instead.
+  def forward(ctx, input, weight, bias, gradient_accumulation_fusion,
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:288: FutureWarning: `torch.cuda.amp.custom_bwd(args...)` is deprecated. Please use `torch.amp.custom_bwd(args..., device_type='cuda')` instead.
+  def backward(ctx, grad_output):
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:250: FutureWarning: `torch.cuda.amp.custom_fwd(args...)` is deprecated. Please use `torch.amp.custom_fwd(args..., device_type='cuda')` instead.
+  def forward(ctx, input, weight, bias, gradient_accumulation_fusion,
+/home/naod/moc/megatron/core/tensor_parallel/layers.py:288: FutureWarning: `torch.cuda.amp.custom_bwd(args...)` is deprecated. Please use `torch.amp.custom_bwd(args..., device_type='cuda')` instead.
+  def backward(ctx, grad_output):
+[train.py] warning: no --dataset-path; using synthetic tokens at /home/naod/moc/checkpoints/gpt2xl_moe/moc_synthetic_data/wikitext-103_mmap_text_document
+[train.py] exp=gpt2xl_moe model=gpt-moe dataset=wikitext-103 data=/home/naod/moc/checkpoints/gpt2xl_moe/moc_synthetic_data/wikitext-103_mmap_text_document
+[train.py] micro_batch=1 grad_accum=1 global_batch=4 world_size=4 dp=4
+[train.py] deepspeed_config=/home/naod/moc/checkpoints/gpt2xl_moe/ds_config_runtime.json moc=False async=False shm_root=
+using world size: 4, data-parallel-size: 4, sequence-parallel size: 1, tensor-model-parallel size: 1, pipeline-model-parallel size: 1 
+WARNING: overriding default arguments for tokenizer_type:GPT2BPETokenizer                        with tokenizer_type:GPT2BPETokenizer
+using torch.float16 for parameters ...
+------------------------ arguments ------------------------
+  accumulate_allreduce_grads_in_fp32 .............. False
+  adam_beta1 ...................................... 0.9
+  adam_beta2 ...................................... 0.999
+  adam_eps ........................................ 1e-08
+  add_bias_linear ................................. True
+  add_position_embedding .......................... True
+  adlr_autoresume ................................. False
+  adlr_autoresume_interval ........................ 1000
+  aml_data_download_path .......................... None
+  apply_layernorm_1p .............................. False
+  apply_query_key_layer_scaling ................... True
+  apply_residual_connection_post_layernorm ........ False
+  async_tensor_model_parallel_allreduce ........... False
+  attention_dropout ............................... 0.1
+  attention_softmax_in_fp32 ....................... False
+  barrier_with_L1_time ............................ True
+  bert_binary_head ................................ True
+  bert_embedder_type .............................. megatron
+  bert_load ....................................... None
+  bf16 ............................................ False
+  bias_dropout_fusion ............................. True
+  bias_gelu_fusion ................................ True
+  biencoder_projection_dim ........................ 0
+  biencoder_shared_query_context_model ............ False
+  block_data_path ................................. None
+  checkpoint_activations .......................... False
+  checkpoint_in_cpu ............................... False
+  checkpoint_num_layers ........................... 1
+  classes_fraction ................................ 1.0
+  clip_grad ....................................... 1.0
+  compression_training ............................ False
+  consumed_train_samples .......................... 0
+  consumed_train_tokens ........................... 0
+  consumed_valid_samples .......................... 0
+  contigious_checkpointing ........................ False
+  cpu_optimizer ................................... False
+  cpu_torch_adam .................................. False
+  create_moe_param_group .......................... True
+  curriculum_learning_legacy ...................... False
+  data_cache_path ................................. None
+  data_efficiency_curriculum_learning ............. False
+  data_impl ....................................... mmap
+  data_parallel_random_init ....................... False
+  data_parallel_size .............................. 4
+  data_path ....................................... ['/home/naod/moc/checkpoints/gpt2xl_moe/moc_synthetic_data/wikitext-103_mmap_text_document']
+  data_per_class_fraction ......................... 1.0
+  data_sharding ................................... True
+  dataloader_type ................................. single
+  DDP_impl ........................................ local
+  decoder_num_layers .............................. None
+  decoder_seq_length .............................. None
+  deepscale ....................................... False
+  deepscale_config ................................ None
+  deepspeed ....................................... True
+  deepspeed_activation_checkpointing .............. False
+  deepspeed_config ................................ /home/naod/moc/checkpoints/gpt2xl_moe/ds_config_runtime.json
+  dino_bottleneck_size ............................ 256
+  dino_freeze_last_layer .......................... 1
+  dino_head_hidden_size ........................... 2048
+  dino_local_crops_number ......................... 10
+  dino_local_img_size ............................. 96
+  dino_norm_last_layer ............................ False
+  dino_teacher_temp ............................... 0.07
+  dino_warmup_teacher_temp ........................ 0.04
+  dino_warmup_teacher_temp_epochs ................. 30
+  distribute_checkpointed_activations ............. False
+  distribute_saved_activations .................... False
+  distributed_backend ............................. nccl
+  distributed_timeout_minutes ..................... 10
+  ds_fused_adam ................................... False
+  ds_inference .................................... False
+  ds_pipeline_enabled ............................. False
+  ds_sequence_parallel_fpdt ....................... False
+  ds_sequence_parallel_fpdt_chunk_size ............ 65536
+  ds_sequence_parallel_fpdt_offloading ............ False
+  ds_sequence_parallel_size ....................... 1
+  embedding_path .................................. None
+  embedding_weights_in_fp32 ....................... False
+  empty_unused_memory_level ....................... 0
+  enable_expert_tensor_parallelism ................ False
+  enable_zbh1_exact_semantics ..................... False
+  enable_zbh1_pipeline ............................ False
+  encoder_num_layers .............................. 48
+  encoder_seq_length .............................. 512
+  end_weight_decay ................................ 0.01
+  eod_mask_loss ................................... False
+  eval_interval ................................... 150
+  eval_iters ...................................... 0
+  evidence_data_path .............................. None
+  exit_duration_in_mins ........................... None
+  exit_interval ................................... None
+  exit_on_missing_checkpoint ...................... False
+  exit_signal_handler ............................. False
+  expert_interval ................................. 2
+  ffn_hidden_size ................................. 6400
+  finetune ........................................ False
+  force_ds_sequence_parallel ...................... False
+  fp16 ............................................ True
+  fp16_lm_cross_entropy ........................... False
+  fp16_optimizer_states ........................... False
+  fp32_residual_connection ........................ False
+  fp8_amax_compute_algo ........................... most_recent
+  fp8_amax_history_len ............................ 1
+  fp8_e4m3 ........................................ False
+  fp8_hybrid ...................................... False
+  fp8_interval .................................... 1
+  fp8_margin ...................................... 0
+  fp8_wgrad ....................................... True
+  global_batch_size ............................... 4
+  gradient_accumulation_fusion .................... False
+  head_lr_mult .................................... 1.0
+  hidden_dropout .................................. 0.1
+  hidden_size ..................................... 1600
+  hidden_size_teacher ............................. None
+  hysteresis ...................................... 2
+  ict_head_size ................................... None
+  ict_load ........................................ None
+  img_h ........................................... 224
+  img_w ........................................... 224
+  indexer_batch_size .............................. 128
+  indexer_log_interval ............................ 1000
+  inference ....................................... False
+  inference_batch_times_seqlen_threshold .......... 512
+  init_method_std ................................. 0.02
+  init_method_xavier_uniform ...................... False
+  initial_loss_scale .............................. 4294967296
+  iter_per_epoch .................................. 1250
+  kd .............................................. False
+  kd_alpha_ce ..................................... 1
+  kd_beta_ce ...................................... 1
+  kd_temp ......................................... 1.0
+  kill_switch_file ................................ None
+  kv_channels ..................................... 64
+  layernorm_epsilon ............................... 1e-05
+  lazy_mpu_init ................................... None
+  load ............................................ None
+  load_tag ........................................ None
+  load_teacher .................................... None
+  local_rank ...................................... 0
+  log_batch_size_to_tensorboard ................... False
+  log_interval .................................... 1
+  log_learning_rate_to_tensorboard ................ True
+  log_loss_scale_to_tensorboard ................... True
+  log_memory_to_tensorboard ....................... False
+  log_num_zeros_in_grad ........................... False
+  log_optimizer_states_to_tensorboard ............. False
+  log_params_norm ................................. False
+  log_timers_to_tensorboard ....................... False
+  log_validation_ppl_to_tensorboard ............... False
+  log_world_size_to_tensorboard ................... False
+  loss_scale ...................................... None
+  loss_scale_window ............................... 1000
+  lr .............................................. 0.0001
+  lr_decay_iters .................................. 149
+  lr_decay_samples ................................ None
+  lr_decay_style .................................. cosine
+  lr_decay_tokens ................................. None
+  lr_warmup_fraction .............................. 0.01
+  lr_warmup_iters ................................. 0
+  lr_warmup_samples ............................... 0
+  lr_warmup_tokens ................................ None
+  make_vocab_size_divisible_by .................... 128
+  mask_factor ..................................... 1.0
+  mask_prob ....................................... 0.15
+  mask_type ....................................... random
+  masked_softmax_fusion ........................... False
+  max_position_embeddings ......................... 512
+  max_tokens_to_oom ............................... 12000
+  mem_efficient_ln ................................ True
+  memory_centric_tiled_linear ..................... False
+  merge_file ...................................... /home/shujie/models/gpt2-xl/merges.txt
+  micro_batch_size ................................ 1
+  min_loss_scale .................................. 1.0
+  min_lr .......................................... 1e-05
+  mlp_type ........................................ standard
+  mmap_warmup ..................................... False
+  moc_adaptive_k .................................. False
+  moc_async ....................................... False
+  moc_dynamic_k ................................... False
+  moc_enable ...................................... False
+  moc_kpersist .................................... 1
+  moc_ksnapshot ................................... 1
+  moc_layer_sizes ................................. None
+  moc_pec_k ....................................... 1
+  moc_plt_threshold ............................... 0.0375
+  moc_selection ................................... sequential
+  moc_shard ....................................... False
+  moc_sharding_strategy ........................... none
+  moc_two_level ................................... False
+  moe_eval_capacity_factor ........................ 1.25
+  moe_expert_parallel_size ........................ 4
+  moe_loss_coeff .................................. 0.0
+  moe_min_capacity ................................ 4
+  moe_token_dropping .............................. True
+  moe_top2_2nd_expert_sampling .................... True
+  moe_train_capacity_factor ....................... 1.25
+  mos ............................................. False
+  no_load_lr_state ................................ False
+  no_load_optim ................................... None
+  no_load_rng ..................................... None
+  no_persist_layer_norm ........................... False
+  no_pipeline_parallel ............................ True
+  no_save_optim ................................... None
+  no_save_rng ..................................... None
+  normalization ................................... layernorm
+  num_attention_heads ............................. 25
+  num_attention_heads_teacher ..................... None
+  num_channels .................................... 3
+  num_classes ..................................... 1000
+  num_experts ..................................... [8]
+  num_experts_switch .............................. None
+  num_experts_teacher ............................. [1]
+  num_key_value_heads ............................. 25
+  num_layers ...................................... 48
+  num_layers_per_virtual_pipeline_stage ........... None
+  num_layers_teacher .............................. None
+  num_workers ..................................... 2
+  onnx_safe ....................................... None
+  openai_gelu ..................................... False
+  optimizer ....................................... adam
+  output_bert_embeddings .......................... False
+  overlap_p2p_comm ................................ False
+  override_opt_param_scheduler .................... True
+  params_dtype .................................... torch.float16
+  partition_activations ........................... False
+  patch_dim ....................................... 16
+  perform_initialization .......................... True
+  pipeline_model_parallel_size .................... 1
+  pipeline_model_parallel_split_rank .............. None
+  profile ......................................... None
+  profile_backward ................................ False
+  profile_ranks ................................... None
+  profile_steps ................................... 2,3
+  query_in_block_prob ............................. 0.1
+  rampup_batch_size ............................... None
+  random_ltd ...................................... False
+  rank ............................................ 0
+  recompute_granularity ........................... full
+  recompute_method ................................ uniform
+  recompute_num_layers ............................ 1
+  remote_device ................................... none
+  repeated_dataloader ............................. False
+  reset_attention_mask ............................ False
+  reset_iteration ................................. False
+  reset_position_ids .............................. False
+  retriever_report_topk_accuracies ................ []
+  retriever_score_scaling ......................... False
+  retriever_seq_length ............................ 256
+  retro_add_retriever ............................. False
+  retro_cyclic_train_iters ........................ None
+  retro_encoder_attention_dropout ................. 0.1
+  retro_encoder_hidden_dropout .................... 0.1
+  retro_encoder_layers ............................ 2
+  retro_num_neighbors ............................. 2
+  retro_num_retrieved_chunks ...................... 2
+  retro_return_doc_ids ............................ False
+  retro_workdir ................................... None
+  return_data_index ............................... False
+  rope_theta ...................................... 10000
+  rotary_percent .................................. 1.0
+  sample_rate ..................................... 1.0
+  save ............................................ /home/naod/moc/checkpoints/gpt2xl_moe
+  save_interval ................................... 10
+  scatter_gather_tensors_in_pipeline .............. True
+  scattered_embeddings ............................ False
+  seed ............................................ 42
+  seq_length ...................................... 512
+  sequence_parallel ............................... False
+  sgd_momentum .................................... 0.9
+  short_seq_prob .................................. 0.1
+  skip_train ...................................... False
+  split ........................................... 969,30,1
+  split_transformers .............................. False
+  squared_relu .................................... False
+  standalone_embedding_stage ...................... False
+  start_weight_decay .............................. 0.01
+  swiglu .......................................... False
+  swin_backbone_type .............................. tiny
+  synchronize_each_layer .......................... False
+  tensor_model_parallel_size ...................... 1
+  tensorboard_dir ................................. None
+  tensorboard_log_interval ........................ 1
+  tensorboard_queue_size .......................... 1000
+  test_data_path .................................. None
+  tile_factor ..................................... 1
+  timing_log_level ................................ 0
+  timing_log_option ............................... minmax
+  titles_data_path ................................ None
+  tokenizer_model ................................. None
+  tokenizer_type .................................. GPT2BPETokenizer
+  topk ............................................ 2
+  train_data_exact_num_epochs ..................... None
+  train_data_path ................................. None
+  train_desc_path ................................. None
+  train_doc_idx_path .............................. None
+  train_idx_path .................................. None
+  train_iters ..................................... 20
+  train_sample_idx_path ........................... None
+  train_samples ................................... None
+  train_shuffle_idx_path .......................... None
+  train_tokens .................................... None
+  transformer_impl ................................ local
+  transformer_pipeline_model_parallel_size ........ 1
+  trust_remote_code ............................... False
+  universal_checkpoint ............................ False
+  untie_embeddings_and_output_weights ............. False
+  use_checkpoint_args ............................. False
+  use_checkpoint_opt_param_scheduler .............. False
+  use_contiguous_buffers_in_local_ddp ............. True
+  use_cpu_initialization .......................... None
+  use_dataset_only ................................ False
+  use_distributed_optimizer ....................... False
+  use_flash_attn .................................. False
+  use_flash_attn_builder .......................... False
+  use_flash_attn_triton ........................... False
+  use_flash_attn_v1 ............................... False
+  use_flash_attn_v2 ............................... False
+  use_one_sent_docs ............................... False
+  use_pin_memory .................................. False
+  use_ring_exchange_p2p ........................... False
+  use_rotary_position_embeddings .................. False
+  use_tutel ....................................... False
+  valid_data_path ................................. None
+  variable_seq_lengths ............................ False
+  virtual_pipeline_model_parallel_size ............ None
+  vision_backbone_type ............................ vit
+  vision_pretraining .............................. False
+  vision_pretraining_type ......................... classify
+  vocab_extra_ids ................................. 0
+  vocab_file ...................................... /home/shujie/models/gpt2-xl/vocab.json
+  vocab_size ...................................... None
+  wandb_exp_name .................................. 
+  wandb_project ................................... 
+  wandb_save_dir .................................. 
+  weight_decay .................................... 0.01
+  weight_decay_incr_style ......................... constant
+  world_size ...................................... 4
+  zero_allgather_bucket_size ...................... 0.0
+  zero_contigious_gradients ....................... False
+  zero_reduce_bucket_size ......................... 0.0
+  zero_reduce_scatter ............................. False
+  zero_stage ...................................... 3
+-------------------- end of arguments ---------------------
+setting number of micro-batches to constant 1
+> building GPT2BPETokenizer tokenizer ...
+ > padded vocab (size: 50257) with 47 dummy tokens (new size: 50304)
+> initializing torch distributed ...
+WARNING: WANDB writing requested but no legit wandb project or experiment name provided, therefore no WANDB logs will be written according to random generated project or experiment name.
+[W1213 21:15:50.550751474 CUDAAllocatorConfig.h:28] Warning: expandable_segments not supported on this platform (function operator())
+[W1213 21:15:50.790468292 CUDAAllocatorConfig.h:28] Warning: expandable_segments not supported on this platform (function operator())
+[W1213 21:15:51.944629161 CUDAAllocatorConfig.h:28] Warning: expandable_segments not supported on this platform (function operator())
+[W1213 21:15:51.949350251 CUDAAllocatorConfig.h:28] Warning: expandable_segments not supported on this platform (function operator())
+> initialized tensor model parallel with size 1
+> initialized pipeline model parallel with size 1
+> setting random seeds to 42 ...
+> initializing model parallel cuda seeds on global rank 0, model parallel rank 0, and data parallel rank 0 with model parallel seed: 2760 and data parallel seed: 42
+> compiling dataset index builder ...
+make: Entering directory '/home/naod/moc/megatron/data'
+make: Nothing to be done for 'default'.
+make: Leaving directory '/home/naod/moc/megatron/data'
+>>> done with dataset index builder. Compilation time: 0.129 seconds
+WARNING: constraints for invoking optimized fused softmax kernel are not met. We default back to unfused kernel invocations.
+> compiling and loading fused kernels ...
+>>> done with compiling and loading fused kernels. Compilation time: 0.020 seconds
+[rank3]:[W1213 21:15:53.184677952 init.cpp:767] Warning: nvfuser is no longer supported in torch script, use _jit_set_nvfuser_enabled is deprecated and a no-op (function operator())
+[rank0]:[W1213 21:15:53.184686526 init.cpp:767] Warning: nvfuser is no longer supported in torch script, use _jit_set_nvfuser_enabled is deprecated and a no-op (function operator())
+[rank1]:[W1213 21:15:53.184685280 init.cpp:767] Warning: nvfuser is no longer supported in torch script, use _jit_set_nvfuser_enabled is deprecated and a no-op (function operator())
+[rank2]:[W1213 21:15:53.184757952 init.cpp:767] Warning: nvfuser is no longer supported in torch script, use _jit_set_nvfuser_enabled is deprecated and a no-op (function operator())
+time to initialize megatron (seconds): 3.717
+[after megatron is initialized] datetime: 2026-12-13 21:15:53 
+building GPT model ...
+Before Building Model
+MA 0.0 GB         Max_MA 0.1 GB         CA 0.0 GB         Max_CA 0 GB 
+CPU Virtual Memory:  used = 77.54 GB, percent = 61.8%
+After Building Model
+MA 1.18 GB         Max_MA 1.24 GB         CA 1.25 GB         Max_CA 1 GB 
+CPU Virtual Memory:  used = 78.26 GB, percent = 62.3%
+ > number of parameters on (tensor, pipeline) model parallel rank (0, 0): 2540022400
+DeepSpeed is enabled.
+[2026-12-13 21:16:52,352] [INFO] [launch.py:253:sigkill_handler] Killing subprocess 2866021
+[2026-12-13 21:16:53,572] [INFO] [launch.py:253:sigkill_handler] Killing subprocess 2866145
+[2026-12-13 21:16:54,630] [INFO] [launch.py:253:sigkill_handler] Killing subprocess 2866148
+[2026-12-13 21:16:55,676] [INFO] [launch.py:253:sigkill_handler] Killing subprocess 2866379
+[2026-12-13 21:16:55,676] [ERROR] [launch.py:259:sigkill_handler] ['/home/naod/miniconda3/envs/naod_env/bin/python', '-u', 'train.py', '--local_rank=3', '--deepspeed', '--deepspeed_config', './ds_config_moc_zero3.json', '--model-path', '/home/shujie/models/gpt2-xl', '--n-layer', '48', '--n-embd', '1600', '--n-head', '25', '--n-inner', '6400', '--seq-length', '512', '--n-positions', '512', '--tp-size', '1', '--pp-size', '1', '--batch-size', '1', '--global-batch-size', '4', '--lr', '1e-4', '--num-experts', '8', '--moe-top-k', '2', '--moe-every-n', '2', '--aux-loss-weight', '0', '--capacity-factor', '1.25', '--recompute-granularity', 'full', '--recompute-method', 'uniform', '--ep-size', '4', '--no-pipeline-parallel', '--save-dir', './checkpoints/gpt2xl_moe', '--exp-name', 'gpt2xl_moe', '--seed', '42', '--train-iters', '20', '--save-interval', '10', '--no-replay-metadata', '--no-masked-softmax-fusion', '--no-gradient-accumulation-fusion'] exits with return code = -9
